@@ -20,6 +20,7 @@ mysql() { return 0; }
 certbot() { echo "CERTBOT_${1}" >> "$EV"; return 1; }   # --nginx = SSL alma; delete = rollback temizliği
 groupadd() { :; }; useradd() { :; }; usermod() { :; }; mknod() { :; }; setfacl() { :; }
 _domain_apply_fs_ownership() { :; }; _domain_fs_plan() { :; }; _apply_chroot_php_deps() { :; }
+_chroot_bootid_ensure() { :; }
 _domain_fpm_purge_ghost_pools() { :; }; _domain_add_bootstrap_shared_fpm() { return 0; }
 render_template() { :; }; aa-disable() { :; }; userdel() { :; }; groupdel() { :; }
 _domain_write_vhost() { printf 'server {\n    include /etc/nginx/custom.d/%s/*.conf;\n}\n' "$(safe_name "$1")" > "${SITES_AVAILABLE}/$1.conf"; echo "VHOST" >> "$EV"; }

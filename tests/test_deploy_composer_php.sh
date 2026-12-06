@@ -92,6 +92,8 @@ assert_eq "$rc" "2" "hyphen-range gibi tanınmayan biçim BELİRSİZ (2) sayıl�
 # ══════════════════ _deploy_composer_php_constraint ══════════════════
 echo "  --- _deploy_composer_php_constraint: composer.json'dan require.php okuma (jq VE awk düşüş yolu) ---"
 
+_deploy_privdrop() { local _u="$1"; shift; "$@"; }
+
 d="$(mktemp -d)"
 cat > "${d}/composer.json" <<'EOF'
 {

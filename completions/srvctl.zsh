@@ -65,6 +65,7 @@ _srvctl() {
                         'rate-limit:Rate-limit profili değiştir'
                         'framework:Framework beyanını değiştir/temizle'
                         'repair:GENİŞ onarım (chroot, FPM/AppArmor, DB/Redis yetkisi, slice, FM)'
+                        'bootid-restore:Tüm alanların chroot boot_id bağlarını kur (açılış birimi çağırır)'
                         'worker:Kuyruk worker yönetimi'
                         'scheduler:Zamanlanmış görev yönetimi'
                     )
@@ -188,6 +189,17 @@ _srvctl() {
                             'none:Beyanı temizle (sıkı disable_functions listesine dön)'
                         )
                         _describe 'framework değeri' framework_values
+                    elif [[ "${words[2]:-}" == "worker" && ${#words} -ge 4 ]]; then
+                        local -a worker_actions
+                        worker_actions=(
+                            'start:Worker başlat (birimi yeniden render eder)'
+                            'stop:Worker durdur'
+                            'status:Worker durumu'
+                            'enable:Worker etkinleştir ve başlat'
+                            'disable:Worker devre dışı bırak ve durdur'
+                            'command:ci4 özel worker komutunu beyan et (spark ... | --show | --clear)'
+                        )
+                        _describe 'worker eylemi' worker_actions
                     else
                         _describe 'domain işlemi' domain_cmds
                     fi

@@ -43,6 +43,8 @@ source "${REPO_ROOT}/tests/lib.sh"
 source "${REPO_ROOT}/lib/core.sh"
 log_action() { :; }
 source "${REPO_ROOT}/lib/deploy.sh"
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/tests/fix5_gnucp.sh"
 
 if ! declare -F _deploy_build_env_overrides >/dev/null 2>&1 \
     || ! declare -F _deploy_env_duplicate_keys >/dev/null 2>&1 \

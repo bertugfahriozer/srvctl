@@ -231,16 +231,25 @@ _backup_run() {
     step "REDIS" "Redis yedekleniyor..."
     local redis_admin_pass
     redis_admin_pass=$(grep "^REDIS_ADMIN_PASS=" "${SRVCTL_CONF}" 2>/dev/null | cut -d= -f2)
-    if [[ -n "$redis_admin_pass" ]]; then
+    local bgsave_done=false
+    if [[ -n "$redis_admin_pass" ]] && _redis_listener_trusted; then
         # Parolayı argv'den uzak tut: REDISCLI_AUTH env (ps'te görünmez).
-        REDISCLI_AUTH="$redis_admin_pass" redis-cli --user admin --no-auth-warning BGSAVE 2>/dev/null || true
+        if REDISCLI_AUTH="$redis_admin_pass" redis-cli --user admin --no-auth-warning BGSAVE 2>/dev/null; then
+            bgsave_done=true
+        fi
         sleep 2
     fi
     cp /var/lib/redis/dump.rdb "${backup_path}/redis.rdb" 2>/dev/null || true
     if [[ -f "${backup_path}/redis.rdb" ]]; then
         _backup_secure_artifact "${backup_path}/redis.rdb"
     fi
-    success "Redis yedeklendi"
+    if $bgsave_done && [[ -f "${backup_path}/redis.rdb" ]]; then
+        success "Redis yedeklendi"
+    elif [[ -f "${backup_path}/redis.rdb" ]]; then
+        warn "BGSAVE yapılamadı (dinleyici doğrulanamadı, parola yok ya da komut başarısız) — yedeğe Redis'in SON kaydettiği dump.rdb kopyalandı; güncel olmayabilir"
+    else
+        warn "Redis yedeği ALINAMADI (BGSAVE yapılamadı ve dump.rdb kopyalanamadı)"
+    fi
 
     # ─── Config yedek ───
     # bkz. yukarıdaki _backup_configs_tar_no_secrets başlık yorumu — karar/

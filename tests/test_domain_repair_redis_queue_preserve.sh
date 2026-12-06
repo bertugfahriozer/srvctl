@@ -45,6 +45,8 @@ source "${REPO_ROOT}/tests/lib.sh"
 source "${REPO_ROOT}/lib/core.sh"
 SRVCTL_TEMPLATES="${REPO_ROOT}/templates"
 log_action() { :; }
+# shellcheck disable=SC2329
+_redis_listener_trusted() { return 0; }
 mysql() { return 0; }
 certbot() { return 0; }
 systemctl() { return 0; }
@@ -64,6 +66,7 @@ FAKE_REDIS_MINOR="0"
 _redis_version_pair() { echo "${FAKE_REDIS_MAJOR} ${FAKE_REDIS_MINOR}"; }
 
 source "${REPO_ROOT}/lib/domain.sh"
+repair_log_isolate
 
 # QL5-L1: _domain_repair domconf yüklenemezse artık REDDEDER (fail-closed). core.sh SRVCTL_ROOT'u sabit
 # '/usr/local/srvctl' tuttuğundan bu test domconf'u yükleyemez; test FM adımını değil Redis scripting kararının korunmasını kilitler.

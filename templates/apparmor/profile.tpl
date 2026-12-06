@@ -277,8 +277,10 @@ profile srvctl-{{SAFE_NAME}} flags=(attach_disconnected) {
   # (ve tüm domainler doğrulanınca) kaldırılabilir.
   {{WEB_ROOT}}/{{DOMAIN}}/shared/var/** rwk,
 
-  # Log dizini (yazma)
+  # Log dizini (yazma): yalnız php-error/php-mail
   {{WEB_ROOT}}/{{DOMAIN}}/logs/** rwk,
+  # FPM master günlükleri kiracı ağacının dışında (kökün açtığı günlükler)
+  /var/log/srvctl/{{DOMAIN}}/php-{fpm-master,access,slow}.log w,
 
   # Temp dizini (okuma + yazma)
   {{WEB_ROOT}}/{{DOMAIN}}/tmp/** rwk,

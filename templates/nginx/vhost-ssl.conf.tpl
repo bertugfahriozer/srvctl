@@ -33,8 +33,8 @@ server {
     root {{WEB_ROOT}}/{{DOMAIN}}/public_html;
     index index.php index.html index.htm;
 
-    access_log {{WEB_ROOT}}/{{DOMAIN}}/logs/access.log security;
-    error_log  {{WEB_ROOT}}/{{DOMAIN}}/logs/error.log warn;
+    access_log /var/log/srvctl/{{DOMAIN}}/access.log security;
+    error_log  /var/log/srvctl/{{DOMAIN}}/error.log warn;
 
     # ─── Güvenlik ───
     disable_symlinks if_not_owner from=$document_root;

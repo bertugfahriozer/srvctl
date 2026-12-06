@@ -1,6 +1,6 @@
 #!/bin/bash
-# QL6-M2: "vhost custom.d'yi include ETMİYOR" durumunda operatöre `domain repair` önerilmesi YANLIŞTI: `repair` vhost
-# yazmaz (vhost'u yalnız `domain add` ve `domain rate-limit` üretir). Doğru metin: elle include + nginx -t
+# QL6-M2: "vhost custom.d'yi include ETMİYOR" durumunda operatöre `domain repair` önerilmesi YANLIŞTI: `repair` vhost'u
+# şablondan yeniden üretmez, include eklemez (vhost'u şablondan yalnız `domain add` ve `domain rate-limit` üretir). Doğru metin: elle include + nginx -t
 # (ya da rate-limit ile şablondan yeniden üretim; yan etkisi söylenerek).
 #   A  ÖNCÜL kilidi: _domain_write_vhost'u yalnız _domain_add ve _domain_rate_limit çağırır; _domain_repair çağırmaz
 #      (repair bir gün vhost yazarsa bu test kırılır → yönlendirme metinleri gözden geçirilmeli)
@@ -36,7 +36,7 @@ H=$(
   source "${REPO_ROOT}/lib/domain.sh" >/dev/null 2>&1
   cmd_domain help 2>&1
 )
-assert_contains "$H" "'repair' vhost YAZMAZ" "C: help: repair vhost yazmaz"
+assert_contains "$H" "'repair' vhost'u şablondan yeniden ÜRETMEZ, include eklemez, çare DEĞİLDİR" "C: help: repair vhost'u yeniden üretmez"
 assert_contains "$H" "/etc/nginx/custom.d/<safe_name>/*.conf;' ekleyip nginx -t" "C: help: elle include + nginx -t"
 
 echo "── D: domconf iletileri ──"

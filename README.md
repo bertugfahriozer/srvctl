@@ -92,7 +92,7 @@ sudo srvctl domain add example.com --php=8.3
 
 ### Sunucu
 ```bash
-sudo srvctl init        # Tek seferlik kurulum (12 + gelişmiş katman)
+sudo srvctl init        # Tek seferlik kurulum (13 + gelişmiş katman)
 sudo srvctl status      # Durum özeti
 sudo srvctl security audit                    # Güvenlik denetimi (skor/100)
 sudo srvctl security harden-fs <domain>       # Dosya-sahiplik modelini ÖNİZLE (dry-run)
@@ -142,6 +142,40 @@ sudo srvctl security harden-fpm <domain> --apply --all  # Uygula | tüm domain'l
 > `.deploy-repo` web kullanıcısı tarafından silinip-değiştirilemez (RC1 kapalı). Eski
 > kurulumlardaki domain'leri yeni modele taşımak için `security harden-fs` kullanın
 > (önce `dry-run` ile önizleyin).
+>
+> **Kök, kiracının yazabildiği yolu izlemez:** `harden-fs` yolunda sembolik bağ olan plan
+> satırını atlar (`--revert` dahil; kontrol dosyası/chroot dizini bağıysa reddeder), web
+> sahipli satırların modunu web kullanıcısı kimliğiyle (`runuser`) değiştirir ve chroot
+> `etc/lib/lib64/usr` altındaki grup/diğer yazma bitlerini ile ACL'leri temizler.
+> `write_meta` alan dizini kök sahipli/grup-diğer yazılamaz değilse ya da `.srvctl-meta`
+> bağsa reddeder (önce `harden-fs --apply`). `domain add/repair/php-switch` chroot kopyası, hedef
+> zincirinde bağ, sert bağ ya da kiracının yazabildiği dizin varsa reddeder. Redis admin
+> parolası (`ACL LOAD`, sürüm okuma, yedek `BGSAVE`) yalnız 127.0.0.1:6379'u dinleyen tek
+> sürecin `redis-server` servisinin MainPID'i olduğu doğrulanırsa gönderilir (başka adreste, ör. 127.0.0.2,
+> dinleyen kiracı kontrolü tetikleyemez). `domain add/repair` ACL bölümünün başında bunu bir kez ölçer:
+> doğrulanamazsa `/etc/redis/users.acl`'e hiç dokunmaz (repair başarısız sayılır, add geri alınır);
+> `ACL LOAD` başarısızsa dosya yük öncesi kopyasına döner. `domain repair` alan dizini kök-yalnız
+> değilse (harden edilmemiş) hiçbir şeye dokunmadan reddedilir (`harden-fs --apply` önce).
+> `backup run` BGSAVE yapılamazsa "Redis yedeklendi" yerine eski `dump.rdb`'nin kopyalandığını söyler.
+>
+> **Redis ve chroot ek sertleştirmeleri:** önbellek kullanıcısına (`redis_<sname>`) Redis >= 7.0
+> ölçülürse `-pubsub|channels/numsub/numpat/shardchannels/shardnumsub` eklenir (6.x/ölçülemeyen
+> sürümde ACL'e dokunulmaz, uyarı basılır). `domain clone` kaynağın `shared/`, `public_html/`, `private/`
+> ağaçlarında adı `.env`/`.env.*` olan bir giriş bağ ya da düz dosya değilse klonu reddeder; hedefte aynı adlı TÜM dosyaları
+> hedef web kullanıcısı kimliğiyle düzenler (hata = sıfır olmayan çıkış; anahtar adları büyük/küçük harfe duyarsız): `board.ws.*`,
+> `cache.redis.*`, `REDIS_PASSWORD/URL/USERNAME` ve `auth[` içeren her satır silinir, `cache.prefix`/`REDIS_PREFIX`
+> hedefin önekine, DB kimlikleri hedefin `.credentials` değerlerine çekilir (hedef Redis kimliğini elle ekleyin).
+> `APP_KEY`/`APP_SECRET`/`encryption.key` klonda AYNEN kalır (klon sonunda uyarılır): farklı sahibe klonluyorsanız yenileyin. `domain add/repair` (ci4) çalışan Redis'in canlı ACL'inde
+> (`ACL GETUSER default`, güvenilir dinleyicide) `default` kullanıcısı kapalı doğrulanamazsa uyarır (pano
+> kimliği boşsa `default`'a düşülür); `REDIS_REQUIRE_DEFAULT_OFF` varsayılanı `true`'dur (fail-closed): `default` açıksa ya da
+> doğrulanamıyorsa pano kimliği üretilmez, `domain repair` ve `domain add`/`domain clone` başarısız olur (add tam geri alınır; çözüm: `user default off` ya da bilinçli `REDIS_REQUIRE_DEFAULT_OFF=false`);
+> `false` yalnız uyarı basar. FPM chroot'una yalnız `/proc/sys/kernel/random/boot_id`
+> salt okur bağlanır (`mount --bind` sonra `mount -o remount,bind,ro,nosuid,nodev,noexec`; kalıcılık
+> `/etc/fstab` ile DEĞİL, açılışta FPM'den önce çalışan `srvctl-chroot-bootid.service` ile — `srvctl init` kurar,
+> birim `srvctl domain bootid-restore` komutunu çağırır; `open_basedir`'e yalnız bu dosya eklenir; `harden-fs` bağı
+> geçici çözüp (`umount -l`) yeniden kurar, `harden-fs --revert` ve `domain remove` kökü kiracıya vermeden önce bağı çözer;
+> mevcut alanlarda bağ ve yeni `open_basedir` için `domain repair`;
+> alan başına FPM unit'i bağ birimine `After=` ile bağlanır — mevcut unit'ler için `domain repair`/yeniden render).
 
 ### Domain — Temel
 ```bash
@@ -168,7 +202,10 @@ sudo srvctl domain migrate example.com user@host [--auto]
 sudo srvctl domain worker <domain> <start|stop|status|enable|disable> [instance]
                          # Laravel queue / Symfony messenger / ci4ms (`spark ci4ms:worker`) yönet.
                          # ci4ms: komut release'te STATİK bulunursa (web kullanıcısıyla, kod çalıştırmadan);
-                         # genel CI4'te worker yoktur
+                         # genel CI4'te beyan edilen özel komut yoksa worker yoktur
+sudo srvctl domain worker <domain> command "spark <komut-adı> [--bayrak[=değer] ...]"
+sudo srvctl domain worker <domain> command --show|--clear
+                         # ci4: özel worker komutunu beyan et / göster / temizle
 sudo srvctl domain scheduler <domain> <start|stop|status|enable|disable>
                          # Laravel `schedule:run` / CI4 `tasks:run` / ci4ms `cronjobs:run` yönet
                          # (Symfony'de yerleşik scheduler yok)
@@ -177,6 +214,57 @@ sudo srvctl domain repair <domain>|--all             # GENİŞ onarım: chroot, 
                                                      # DB yetkisi + parola senkronu, Redis ACL, slice, FM dosyaları
 sudo srvctl domain fm-root <domain>|--all [--apply]  # YALNIZ /_fm 403 kökü (kuru varsayılan; yazım gerekirse tek nginx -t + tek reload)
 ```
+
+**CI4 özel worker (`domain worker <domain> command`):** beyan `.srvctl-meta`'ya `WORKER_COMMAND=`
+olarak yazılır (root:644) ve yalnız `framework=ci4` domain'ler içindir; beyan varsa release'te
+statik bulunan `ci4ms:worker` varyantından ÖNCE gelir, yoksa `worker start/enable` ci4ms
+varyantını (varsa) ya da uyarıp durmayı sürdürür; laravel/symfony davranışı değişmez. Komut systemd
+`ExecStart=` satırına girdiğinden `WORKER_COMMAND` okuması **hardened olsun olmasın** kök sahipli
+meta ister: alan dizini ve `.srvctl-meta` root sahipli, grup/diğer yazılamaz, sembolik
+bağ değil olmalı; değilse okuma/yazma (`--show`/`--clear` ve beyan varken `worker enable` dahil)
+reddedilir. Beyan yoksa `worker enable` bu kapıya takılmaz (ci4ms statik worker hardened olmayan
+domain'de de çalışır). Hardened olmayan eski domain'de beyan için önce `srvctl security harden-fs <domain> --apply`.
+- **Dilbilgisi (yazarken ve okurken doğrulanır, bozuk değer fail-closed):** `spark`
+  + komut adı (`^[a-z][a-z0-9:_-]{0,63}$`) + en çok 4 uzun bayrak
+  (`^--[a-z][a-z0-9-]{0,31}(=[A-Za-z0-9._:-]{1,64})?$`). Kabuk karakteri, tırnak,
+  `$`, `%` (systemd specifier), ters bölü, boşluk-içi değer, yol (`/`, `..`) ve
+  büyük harf reddedilir. Bu yalnız söz dizimi kapısıdır: hangi `spark` komutunun çalışacağı
+  root operatörün kararıdır.
+- **Tek komut, framework değişimi:** ci4'te domain başına TEK `WORKER_COMMAND` vardır,
+  instance başına komut yoktur (ikinci instance aynı soketi bağlayamaz). `domain framework
+  <domain> laravel|symfony` sonrası eski `WORKER_COMMAND` meta'da kalır ve ci4'e dönülünce
+  yeniden devreye girer (istemiyorsanız `srvctl domain worker <domain> command --clear` ile temizleyin).
+- **Birim:** `User=web_<sname>`, `AppArmorProfile=srvctl-<sname>-cli`,
+  `ExecStart=<php> spark <komut> ...`; beyan edilen komutta `Restart=always`, `RestartSec=5`
+  (StartLimit 5/120 sn: anında çöken komut ~25 sn sonra durur, sonsuz döngü yok).
+  Beyanı değiştirince birim `worker enable` (çalışıyorsa `stop` + `start`) ile
+  yeniden render edilir; `command` çalışan servise dokunmaz. Her başarılı deploy
+  ve rollback sonrası `srvctl-worker-<sname>@*.service` yeniden başlatılır.
+- **AppArmor/ağ güvenliği:** pano/soket daemon'ları Unix soketi dinler: ci4 özel worker'ın
+  soketi domain'in `shared/ws/` dizinindedir. Dizini srvctl yaratmaz, operatör yaratır;
+  `-cli` profilinde yalnız `shared/ws/board.sock` için dar `rw` kuralı ve
+  `network unix stream,` vardır (FPM profilinde yok: web istekleri soketi açıp silemez).
+  Mevcut domain'de kural `srvctl domain repair <domain>` ile profil yeniden yüklenene dek yoktur.
+  TCP dinleyen worker için `network inet stream,` açıktır (adres/port sınırı yok);
+  loopback portları sunucu geneli paylaşımlıdır, domain başına benzersiz port kullanın.
+- **Taşıma:** `.srvctl-meta` yedeğe/`domain migrate`'e girmez; `php-switch` birimi
+  yeniden render etmez. Geri yükleme/taşıma/PHP değişiminden sonra `command` ve
+  `worker enable` yeniden uygulanmalıdır.
+
+**Pano WebSocket Redis kimliği (yalnız ci4; `domain add` ve `domain repair`):** alan başına
+ayrı ACL kullanıcısı `redisws_<sname>` (uygulama/önbellek kullanıcısı `redis_<sname>`'e
+dokunulmaz). Satır tek kaynak saf fonksiyondan (`_domain_build_redis_ws_acl_line`) gelir:
+`user redisws_<sname> on >PAROLA resetkeys resetchannels &<sname>:request_board -@all +publish +subscribe`
+— yalnız kendi kanalında PUBLISH/SUBSCRIBE; anahtar ve başka komut yok (`PING`/`ACL WHOAMI`
+dahil `NOPERM`), `default` kullanıcı açılmaz. Kanal ACL'i desteklenmiyorsa (Redis < 6.2 ya da
+sürüm belirsiz) kullanıcı **oluşturulmaz** ve operatör uyarılır (kanal izolasyonu olmadan
+alan-başı kimlik güvenlik sağlamaz). Parola `.credentials` içinde `REDIS_WS_PASS`'tir
+(`repair` geçerli parolayı korur, oynanmış değeri yenisiyle değiştirir). Uygulama için parola
+dosyası `shared/.redis-ws` (0600, sahip `web_<sname>`) iki `.env` satırı taşır
+(`board.ws.redisUser`/`board.ws.redisPassword`); `.env` iskeleti parola taşımaz, yalnız bu
+dosyayı işaret eder. Dosyayı kök değil **web kullanıcısı** (`runuser`) yazar: kök,
+web'in yazabildiği `shared/` içinde dosya oluşturmaz/chown/chmod etmez (sembolik bağ
+izleme). `domain remove` satırı siler. Mevcut domain'e: `srvctl domain repair <domain>`.
 
 **Bellek eşikleri — `--memory` ne yapar:** verdiğiniz değer **tavan** (`MemoryMax`)
 olarak kalır; `MemoryHigh` ve `MemorySwapMax` ondan türetilir (`High ≈ Max×8/9`,
@@ -274,7 +362,7 @@ kanalına düşer). **`domain nginx`'te `--force` YOKTUR** (aşağıdaki izin li
 > **Bu sürümden önce oluşturulmuş domainler:** vhost'larında `custom.d` include
 > satırı yoktur. `domain nginx` (ve `fm-auth on`, `fm-root`) bunu fark edip durur —
 > sessizce etkisiz kalmasındansa açıkça durması tercih edildi. **`domain repair` bunun çaresi DEĞİLDİR:**
-> `repair` vhost'u yazmaz (vhost'u yalnız `domain add` ve `domain rate-limit` üretir). Çare:
+> `repair` vhost'u şablondan yeniden ÜRETMEZ, include eklemez (yalnız `access_log`/`error_log` yollarını taşır; vhost'u şablondan yalnız `domain add` ve `domain rate-limit` üretir). Çare:
 > (1) önerilen — vhost'un `server { … }` bloğuna elle `include /etc/nginx/custom.d/<safe_name>/*.conf;`
 > ekleyip `sudo nginx -t`, sonra `sudo srvctl domain reload <domain> --nginx`;
 > (2) `sudo srvctl domain rate-limit <domain> <mevcut-profil>` vhost'u şablondan YENİDEN üretir
@@ -1232,13 +1320,23 @@ sudo srvctl changelog search DEPLOY
 /var/www/example.com/
 ├── public_html/    Nginx root (deploy'da release/public'e symlink)
 ├── private/        Uygulama kodu (app, system, vendor, writable...)
-├── shared/         Deploy'lar arası paylaşılan (.env, writable, hooks/)
+├── shared/         Deploy'lar arası paylaşılan (.env, .redis-ws, writable, hooks/)
 ├── releases/       Deploy geçmişi (son 5)
 ├── logs/  tmp/  sessions/
 ├── dev/  etc/      chroot ortamı
 ├── .credentials    DB/Redis kimlik bilgileri (root:600)
 └── .suspended      (varsa) bakım modu bayrağı
 ```
+
+### Kök günlükleri — `/var/log/srvctl/<alan>/`
+
+Kökün açtığı günlükler kiracının yazabildiği `<alan>/logs/` dizininde değil, kiracı ağacının dışındaki `/var/log/srvctl/<alan>/` altında tutulur; kök, kiracının yazabildiği bir yolu açmaz.
+
+- **Burada olanlar:** nginx `access.log` ve `error.log`; izole FPM biriminin ana süreç günlüğü `php-fpm-master.log`; havuzun `php-access.log` ve `php-slow.log` dosyaları. Alan dizini root sahipli, grubu alanın web kullanıcısı, `750`; üstteki `/var/log/srvctl` dizini root sahipli `751`.
+- **Alanın `logs/` dizininde kalanlar:** web kullanıcısının yazdığı `php-error.log` ve `php-mail.log`.
+- **Taşıma:** `sudo srvctl domain repair <alan>` günlük dizinini kurar, vhost'taki `access_log`/`error_log` yollarını yeni dizine çevirir ve logrotate dosyasını yeniden üretir; FPM yapılandırması `repair`'in FPM adımında şablondan yeniden yazılır (AppArmor profili yüklenemezse o adım atlanır). Kiracı dizinindeki eski günlüklere dokunmaz. Günlük dizini önceden varsa ve kök-yalnız değilse (başka sahip, grup/diğer yazılabilir, sembolik bağ) dizini sahiplenmez, FPM'e dokunmadan hata ile çıkar.
+- **Denetim:** `sudo srvctl security audit`, kök günlük yollarından biri kiracı ağacını gösteriyorsa ya da yapılandırma okunamıyorsa FAIL verir ve `domain repair` önerir.
+- **Okuma:** `sudo srvctl monitor traffic <alan>` `/var/log/srvctl/<alan>/access.log` dosyasını okur; günlük dizini ya da dosya sembolik bağsa reddeder.
 
 ---
 

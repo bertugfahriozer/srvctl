@@ -45,6 +45,8 @@ export WEB_ROOT="$(mktemp -d)"
 source "${REPO_ROOT}/tests/lib.sh"
 source "${REPO_ROOT}/lib/core.sh"
 log_action() { :; }
+# shellcheck disable=SC2329
+_redis_listener_trusted() { return 0; }
 source "${REPO_ROOT}/lib/init.sh"
 
 # ─── Ağa/gerçek servise ASLA dokunma: varsayılan olarak çağrılırsa görünür

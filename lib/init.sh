@@ -1,11 +1,11 @@
 #!/bin/bash
 # ═══════════════════════════════════════════════
 #  init.sh — Sunucu İlk Kurulumu (tek seferlik, kesintiye dayanıklı)
-#  12 güvenlik katmanını otomatik yapılandırır
+#  13 güvenlik katmanını otomatik yapılandırır
 # ═══════════════════════════════════════════════
 
 # ─── Adım tamamlanma marker'ları (root-only state) ───
-# Neden: init tek bir dev script değil, 12 adımlık uzun bir zincir (apt, systemd
+# Neden: init tek bir dev script değil, 13 adımlık uzun bir zincir (apt, systemd
 # restart'ları, git clone...). Ctrl+C veya bir paket hatasıyla yarıda kesilirse
 # eskiden TEK çıkış yolu baştan başlamaktı — bu da firewall adımındaki
 # 'ufw --force reset' yüzünden ip.sh'ın yazdığı tüm ban/whitelist kurallarını
@@ -106,7 +106,7 @@ cmd_init() {
         info "Önceki init'ten tamamlanmış adımlar bulundu — yalnızca eksik/başarısız adımlar çalıştırılacak (baştan başlamak için: srvctl init --force)"
     fi
 
-    local total=12
+    local total=13
     local current=0
 
     # ─── 1. Sistem Güncellemesi ───
@@ -156,6 +156,10 @@ cmd_init() {
     # ─── 12. Gelişmiş Güvenlik Katmanları ───
     current=$((current + 1))
     _init_run_step "$current" "$total" "advanced_security" "Gelişmiş güvenlik (cgroups, ModSecurity, AIDE, ClamAV, GeoIP)..." _init_step_advanced_security
+
+    # ─── 13. Chroot boot_id bağı (açılışta, FPM'den önce) ───
+    current=$((current + 1))
+    _init_run_step "$current" "$total" "chroot_bootid" "Chroot boot_id açılış birimi..." _init_step_chroot_bootid
 
     # ─── Dizinler (saf idempotent — marker gerekmez) ───
     mkdir -p "${WEB_ROOT}" "${SRVCTL_ROOT}/logs"
@@ -468,6 +472,21 @@ _init_step_fail2ban_auditd() {
     _setup_cron_jobs
     _create_deployer_user
     success "Fail2Ban + auditd aktif"
+}
+
+# Alan chroot'larının boot_id bağını açılışta kuran oneshot birim (fstab YOK — bkz. şablon başlığı).
+# 'start' birimi hemen de çalıştırır: mevcut kurulumlarda bağlar kurulur.
+_init_step_chroot_bootid() {
+    local unit="${SRVCTL_SYSTEMD_DIR:-/etc/systemd/system}/srvctl-chroot-bootid.service"
+    render_template "${SRVCTL_TEMPLATES}/systemd/srvctl-chroot-bootid.service.tpl" \
+        "SRVCTL_ROOT=${SRVCTL_ROOT}" > "$unit" || { warn "srvctl-chroot-bootid.service yazılamadı: ${unit}"; return 1; }
+    chmod 644 "$unit" || return 1
+    systemctl daemon-reload >/dev/null 2>&1 || { warn "systemctl daemon-reload başarısız"; return 1; }
+    systemctl enable srvctl-chroot-bootid.service >/dev/null 2>&1 \
+        || { warn "srvctl-chroot-bootid.service etkinleştirilemedi"; return 1; }
+    systemctl start srvctl-chroot-bootid.service >/dev/null 2>&1 \
+        || warn "Bazı alanların boot_id bağı kurulamadı (harden edilmemiş alan olabilir) — 'journalctl -u srvctl-chroot-bootid' ile bakın"
+    success "srvctl-chroot-bootid.service etkin (açılışta chroot boot_id bağları kurulur)"
 }
 
 _init_step_advanced_security() {

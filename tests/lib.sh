@@ -58,6 +58,17 @@ assert_fail() {
     fi
 }
 
+# Kök günlük yolları: 'domain repair' koşan eski testlerin konusu kök günlük yolları değil. Günlük kök dizini geçici dizine
+# yönlenir ve _domain_repair_log_paths (vhost/logrotate yazımı) etkisizleşir; AppArmor profilleri yüklenmiş sayılır
+# (yüklenemezse repair FPM adımını atlar; apparmor_parser macOS'ta yok). lib/domain.sh source edildikten SONRA çağrılır.
+# shellcheck disable=SC2329  # lib.sh'yi source eden testler çağırır
+repair_log_isolate() {
+    SRVCTL_DOMAIN_LOG_ROOT="$(mktemp -d)"
+    export SRVCTL_DOMAIN_LOG_ROOT
+    _domain_repair_log_paths() { return 0; }
+    _domain_render_apparmor_profiles() { return 0; }
+}
+
 test_summary() {
     echo ""
     echo "  Toplam: ${TESTS_RUN}, Başarısız: ${TESTS_FAIL}"

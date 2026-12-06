@@ -30,6 +30,9 @@ source "${REPO_ROOT}/tests/lib.sh"
 source "${REPO_ROOT}/lib/core.sh"
 log_action() { :; }
 source "${REPO_ROOT}/lib/deploy.sh"
+# _deploy_link_shared bootstrap kopyasını web kullanıcısıyla yapar: kök/runuser yok, taklit
+id() { return 0; }
+runuser() { shift 3; "$@"; }
 
 # error() ile exit eden fonksiyonları güvenle çağırmak için: subshell'de
 # çalıştır, exit kodu subshell'i öldürür — üst test script'i hayatta kalır.
@@ -89,7 +92,7 @@ if declare -F _deploy_link_shared >/dev/null 2>&1 && declare -F _deploy_assert_s
     # ── Mutlu yol: shared/ tarafı henüz yok, release içinde mevcut -> bootstrap edilir ──
     mkdir -p "${release}/storage/app"
     echo "veri" > "${release}/storage/app/dosya.txt"
-    assert_ok _deploy_link_shared "$release" "$shared" "storage" "storage"
+    assert_ok _deploy_link_shared "$release" "$shared" "storage" "storage" web_x
     ex() { [[ -e "$1" ]] && echo var || echo yok; }
     assert_eq "$(ex "${shared}/storage/app/dosya.txt")" "var" "release içeriği shared'e taşındı (bootstrap)"
     assert_eq "$(readlink "${release}/storage")" "../../shared/storage" "release/storage GÖRELİ symlink oldu (bkz. not)"
@@ -109,7 +112,7 @@ if declare -F _deploy_link_shared >/dev/null 2>&1 && declare -F _deploy_assert_s
     mkdir -p "$release2" "$shared2"
     ln -s /etc "${shared2}/writable"   # saldırgan: shared/writable -> /etc
     mkdir -p "${release2}/writable"
-    assert_fail _run_isolated _deploy_link_shared "$release2" "$shared2" "writable" "writable"
+    assert_fail _run_isolated _deploy_link_shared "$release2" "$shared2" "writable" "writable" web_x
     assert_eq "$(ex "${release2}/writable")" "var" \
         "reddedilince release içindeki orijinal dizin SİLİNMEDİ (rm -rf tetiklenmedi)"
 
@@ -119,14 +122,24 @@ if declare -F _deploy_link_shared >/dev/null 2>&1 && declare -F _deploy_assert_s
     shared3="${base3}/shared"
     mkdir -p "$release3" "$shared3"
     ln -s /etc "${shared3}/bootstrap-cache"
-    assert_fail _run_isolated _deploy_link_shared "$release3" "$shared3" "bootstrap/cache" "bootstrap-cache"
+    assert_fail _run_isolated _deploy_link_shared "$release3" "$shared3" "bootstrap/cache" "bootstrap-cache" web_x
+
+    # ── release içinde üst bileşen sembolik bağsa (repodan geldi) REDDEDİLİR; bağın hedefine dokunulmaz ──
+    base5="${WEB_ROOT}/bag.example.com"
+    release5="${base5}/releases/20260101_000001"
+    shared5="${base5}/shared"
+    victim5="${base5}/kurban"
+    mkdir -p "$release5" "$shared5" "${victim5}/log"
+    ln -s "$victim5" "${release5}/var"
+    assert_fail _run_isolated _deploy_link_shared "$release5" "$shared5" "var/log" "var-log" web_x
+    assert_eq "$(ex "${victim5}/log")" "var" "bağın hedefindeki dizin SİLİNMEDİ"
 
     # ── Ne shared/ ne release/ tarafında hedef var -> 2 döner (atlanır, hata değil) ──
     base4="${WEB_ROOT}/yok.example.com"
     release4="${base4}/releases/20260101_000001"
     shared4="${base4}/shared"
     mkdir -p "$release4" "$shared4"
-    _deploy_link_shared "$release4" "$shared4" "storage" "storage" >/dev/null 2>&1
+    _deploy_link_shared "$release4" "$shared4" "storage" "storage" web_x >/dev/null 2>&1
     rc_missing=$?
     assert_eq "$rc_missing" "2" "ikisi de yoksa 2 döner (atlanır, error() TETİKLENMEZ)"
 else

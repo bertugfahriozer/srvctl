@@ -18,6 +18,9 @@ EV="${T}/ev.log"
 domain_exists() { [[ "$1" == "kaynak.test" ]]; }
 _derive_php() { echo "8.3"; }
 _domain_clone_conf_scan() { return 0; }
+_domain_clone_src_secrets() { return 0; }
+_domain_clone_src_secret_scan() { return 0; }
+read_credentials() { DB_USER=u; DB_PASS=p; }
 _domain_add() { echo "ADD $*" >> "$EV"; mkdir -p "${WEB_ROOT}/${1}"; }
 rsync() { echo "RSYNC" >> "$EV"; exit 77; }
 CF_RC=1

@@ -70,7 +70,7 @@ chroot = {{WEB_ROOT}}/{{DOMAIN}}
 chdir = /public_html
 
 ; ─── open_basedir (chroot içindeki göreceli yollar) ───
-php_admin_value[open_basedir] = /public_html/:/private/:/tmp/:/sessions/:/releases/:/shared/
+php_admin_value[open_basedir] = /public_html/:/private/:/tmp/:/sessions/:/releases/:/shared/:/proc/sys/kernel/random/boot_id
 php_admin_value[upload_tmp_dir] = /tmp/
 php_admin_value[session.save_path] = /sessions/
 php_admin_value[sys_temp_dir] = /tmp/
@@ -177,6 +177,7 @@ clear_env = yes
 ; ─── Loglama ───
 ; NOT: access.log ve slowlog POOL direktifleridir; php-fpm MASTER (chroot DIŞI)
 ; tarafından açılır → GERÇEK yol olmalı (chroot-relative /logs master'da bulunamaz).
+; Yol kiracı ağacının DIŞINDADIR (root:web 750): kök kiracının yazabildiği bir yolu açmaz.
 ; mail.log php_admin_value'dur (worker/chroot içi) → chroot-relative kalır.
 ; GÜVENLİK DENETİMİ EKİ (DÜZELTME — bu satırı "artık etkisiz" sanma):
 ; yukarıdaki disable_functions mail()/mb_send_mail()/imap_mail()'i kapatır
@@ -188,11 +189,11 @@ clear_env = yes
 ; HÂLÂ AKTİF bir yazma yolu olabilir; kaldırılması AYRI bir karardır ve bu
 ; turda yapılmadı.
 php_admin_value[mail.log] = /logs/php-mail.log
-access.log = {{WEB_ROOT}}/{{DOMAIN}}/logs/php-access.log
+access.log = /var/log/srvctl/{{DOMAIN}}/php-access.log
 access.format = "%R - %u %t \"%m %r\" %s %f %{mili}d %{kilo}M %C%%"
 
 ; ─── Slowlog (yavaş sorguları yakala) ───
-slowlog = {{WEB_ROOT}}/{{DOMAIN}}/logs/php-slow.log
+slowlog = /var/log/srvctl/{{DOMAIN}}/php-slow.log
 request_slowlog_timeout = 5s
 
 ; ═══════════════════════════════════════════════

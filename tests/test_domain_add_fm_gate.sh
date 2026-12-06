@@ -144,6 +144,7 @@ _post_stubs() {
     _domain_apply_fs_ownership() { :; }
     _domain_fs_plan() { :; }
     _apply_chroot_php_deps() { :; }
+    _chroot_bootid_ensure() { :; }
     _domain_fpm_purge_ghost_pools() { :; }
     _domain_add_bootstrap_shared_fpm() { return 0; }
     render_template() { :; }

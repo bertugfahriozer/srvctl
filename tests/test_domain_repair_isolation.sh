@@ -51,6 +51,7 @@ redis-cli() { return 0; }
 # (test_domain_repair_reporting.sh) ayrıca doğrulanıyor.
 id() { return 0; }
 source "${REPO_ROOT}/lib/domain.sh"
+repair_log_isolate
 
 # QL5-L1: _domain_repair domconf yüklenemezse artık REDDEDER (fail-closed). core.sh SRVCTL_ROOT'u sabit
 # '/usr/local/srvctl' tuttuğundan bu test domconf'u yükleyemez; test FM adımını değil repair izolasyon-farkındalığını kilitler.
