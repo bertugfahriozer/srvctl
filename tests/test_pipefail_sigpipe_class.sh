@@ -144,7 +144,7 @@ lib/core.sh|grep -v|P|head=2
 lib/core.sh|REDISCLI_AUTH=$redis_admin_pass redis-cli|P|grep -m1=1
 lib/core.sh|redis-cli INFO|P|grep -m1=1
 lib/core.sh|systemctl list-units|P|grep -q=1
-lib/deploy.sh|grep -rl|P|head=1
+lib/deploy.sh|_deploy_privdrop $web_user|P|head=1
 lib/deploy.sh|_deploy_release_ids $releases|P|head=1
 lib/domain.sh|mysql -N|P|grep -qx=1
 lib/domconf.sh|LC_ALL=C tr|P|cmp -s=1

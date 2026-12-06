@@ -53,8 +53,12 @@ export SRVCTL_RESOURCE_PROFILES="${REPO_ROOT}/conf/resource-profiles.conf"
 export SRVCTL_LOCK_DIR="$(mktemp -d)"
 source "${REPO_ROOT}/tests/lib.sh"
 source "${REPO_ROOT}/lib/core.sh"
+# Bu dosya domain listesi/repair sayacını ölçer; 'default' kullanıcı kapısı (varsayılan true) test_redis_ws_default_off.sh'te.
+REDIS_REQUIRE_DEFAULT_OFF=false
 SRVCTL_TEMPLATES="${REPO_ROOT}/templates"
 log_action() { :; }
+# shellcheck disable=SC2329
+_redis_listener_trusted() { return 0; }
 mysql() { return 0; }
 redis-cli() { return 0; }
 systemctl() { return 0; }
@@ -67,6 +71,9 @@ export SRVCTL_PHP_POOL_DIR="$(mktemp -d)"
 
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/lib/domain.sh"
+repair_log_isolate
+# shellcheck disable=SC2329
+_chroot_bootid_ensure() { return 0; }
 
 # QL5-L1: _domain_repair domconf yüklenemezse artık REDDEDER (fail-closed). core.sh SRVCTL_ROOT'u sabit
 # '/usr/local/srvctl' tuttuğundan bu test domconf'u yükleyemez; test FM adımını değil list_all_domains/credentials kapısını kilitler.

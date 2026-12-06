@@ -3129,12 +3129,13 @@ EOF
 }
 
 # vhost'un custom.d dizinini yüklememesi hatasında operatöre 'domain repair' ÖNERİLMEZ: _domain_repair
-# vhost YAZMAZ (yalnız FPM havuzu / AppArmor / DB / Redis adımları; _domain_write_vhost'u yalnız 'domain add' ve
+# vhost'u şablondan yeniden ÜRETMEZ, include eklemez (vhost'ta yalnız günlük yolu satırlarını taşır; geri kalanı FPM
+# havuzu / AppArmor / DB / Redis adımları; _domain_write_vhost'u yalnız 'domain add' ve
 # 'domain rate-limit' çağırır — tests/test_domain_nginx_include_guidance.sh A) ve geniş yan etkilidir. Doğru çıkış
 # (elle include) hata satırının KENDİSİNDE yazılır; bu yardımcı yalnız alternatifi ve yan etkisini ekler.
 _domconf_vhost_include_alt() {
     local domain="$1"
-    printf "('repair' vhost YAZMAZ, çare DEĞİLDİR.) Vhost'u şablondan yeniden üreten tek komut 'srvctl domain rate-limit %s <mevcut-profil>'dir — YAN ETKİSİ: vhost'un TAMAMINI şablondan yeniden yazar (vhost'taki tüm elle düzenlemeler kaybolur), nginx -t + reload yapar" "$domain"
+    printf "('repair' vhost'u şablondan yeniden ÜRETMEZ, include eklemez, çare DEĞİLDİR.) Vhost'u şablondan yeniden üreten tek komut 'srvctl domain rate-limit %s <mevcut-profil>'dir — YAN ETKİSİ: vhost'un TAMAMINI şablondan yeniden yazar (vhost'taki tüm elle düzenlemeler kaybolur), nginx -t + reload yapar" "$domain"
 }
 
 # ───────────────────────────────────────────────────────────────

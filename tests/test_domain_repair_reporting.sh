@@ -54,8 +54,12 @@ export SRVCTL_LOCK_DIR="$(mktemp -d)"
 export SRVCTL_NGINX_CONF_D="$(mktemp -d)"
 source "${REPO_ROOT}/tests/lib.sh"
 source "${REPO_ROOT}/lib/core.sh"
+# Bu dosya repair raporlamasını ölçer; 'default' kullanıcı kapısı (varsayılan true) test_redis_ws_default_off.sh'te.
+REDIS_REQUIRE_DEFAULT_OFF=false
 SRVCTL_TEMPLATES="${REPO_ROOT}/templates"
 log_action() { :; }
+# shellcheck disable=SC2329
+_redis_listener_trusted() { return 0; }
 mysql() { return 0; }
 redis-cli() { return 0; }
 
@@ -83,6 +87,9 @@ id() { return 0; }
 
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/lib/domain.sh"
+repair_log_isolate
+# shellcheck disable=SC2329
+_chroot_bootid_ensure() { return 0; }
 
 # QL5-L1: _domain_repair domconf yüklenemezse artık REDDEDER (fail-closed). core.sh SRVCTL_ROOT'u sabit
 # '/usr/local/srvctl' tuttuğundan Bölüm A–E domconf'u yükleyemez ve FM adımını kilitlemez: orijinaller

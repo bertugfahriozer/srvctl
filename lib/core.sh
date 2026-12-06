@@ -8,6 +8,10 @@ SRVCTL_ROOT="/usr/local/srvctl"
 SRVCTL_CONF="${SRVCTL_ROOT}/conf/srvctl.conf"
 SRVCTL_LOG="${SRVCTL_ROOT}/logs/srvctl.log"
 SRVCTL_TEMPLATES="${SRVCTL_ROOT}/templates"
+SRVCTL_DOMAIN_LOG_ROOT="${SRVCTL_DOMAIN_LOG_ROOT:-/var/log/srvctl}"
+# Release kimliği biçimi (TEK KAYNAK): deploy `date +%Y%m%d_%H%M%S` + `_deploy_rand_suffix` üretir;
+# _deploy_is_release_id (deploy.sh) ve harden-fs bağ kabulü (domain.sh) bunu kullanır.
+[[ -n "${_DEPLOY_RELEASE_ID_RE:-}" ]] || readonly _DEPLOY_RELEASE_ID_RE='^([0-9]{4})([0-9]{2})([0-9]{2})_([0-9]{2})([0-9]{2})([0-9]{2})(_[0-9a-f]{6})?$'
 
 # ─── Renkler ───
 RED='\033[0;31m'
@@ -164,6 +168,30 @@ validate_gpg_recipient() {
     [[ "$v" =~ ^[A-Za-z0-9._%+=@-]+$ ]]
 }
 
+# CI4 özel worker komutu: yalnız 'spark <komut-adı> [--bayrak[=değer] ...]'
+# (en çok 4 bayrak). Değer systemd ExecStart= satırına gömülür ve systemd '$'
+# ile '%' genişletir; bu yüzden dilbilgisi kasıtlı dar: boşluk-içi değer,
+# tırnak, ters bölü, yol ('/', '..'), büyük harf ve kabuk metakarakteri yok. Yazarken
+# (domain worker command), okurken (_domain_worker_cmd) ve harden-fs yeniden
+# yazımında (_meta_validate_value) AYNI doğrulayıcı çağrılır.
+validate_worker_command() {
+    local LC_ALL=C
+    local v="$1"
+    local name_re='^[a-z][a-z0-9:_-]{0,63}$'
+    local flag_re='^--[a-z][a-z0-9-]{0,31}(=[A-Za-z0-9._:-]{1,64})?$'
+    [[ -n "$v" && "$v" != *[![:print:]]* ]] || return 1
+    [[ "$v" != " "* && "$v" != *" " && "$v" != *"  "* && "$v" != *..* ]] || return 1
+    local -a w
+    IFS=' ' read -r -a w <<< "$v"
+    [[ "${w[0]:-}" == "spark" && "${#w[@]}" -ge 2 && "${#w[@]}" -le 6 ]] || return 1
+    [[ "${w[1]}" =~ $name_re ]] || return 1
+    local i
+    for (( i = 2; i < ${#w[@]}; i++ )); do
+        [[ "${w[i]}" =~ $flag_re ]] || return 1
+    done
+    return 0
+}
+
 # ─── Yapılandırma ───
 load_config() {
     if [[ -f "$SRVCTL_CONF" ]]; then
@@ -225,6 +253,10 @@ load_config() {
     # BAŞLATILMADAN reddedilir.
     BACKUP_MIN_FREE_MB="${BACKUP_MIN_FREE_MB:-500}"
 
+    # Canlı ACL'de 'default' kullanıcısı kapalı doğrulanamazsa pano WebSocket kimliği
+    # üretimi reddedilir (ci4 'domain add/repair'). Varsayılan true (fail-closed); false yalnız uyarı.
+    REDIS_REQUIRE_DEFAULT_OFF="${REDIS_REQUIRE_DEFAULT_OFF:-true}"
+
     # ─── Self-update yedek saklama (lib/selfupdate.sh okur) ───
     # Son N kurulum yedeği tutulur. En az 1 ZORUNLUDUR — 0'a izin verilirse
     # 'self-update run' BAŞARILI bir güncellemeden hemen SONRA kendi az önce
@@ -272,6 +304,8 @@ load_config() {
         || error "Geçersiz BACKUP_GPG_RECIPIENT: ${BACKUP_GPG_RECIPIENT} (boşluk/öncü '-' yok; yalnız harf/rakam/._%+=@- karakterleri)"
     validate_uint "$BACKUP_MIN_FREE_MB" 10000000 \
         || error "Geçersiz BACKUP_MIN_FREE_MB: ${BACKUP_MIN_FREE_MB} (0-10000000 arası MB)"
+    validate_bool "$REDIS_REQUIRE_DEFAULT_OFF" \
+        || error "Geçersiz REDIS_REQUIRE_DEFAULT_OFF: ${REDIS_REQUIRE_DEFAULT_OFF} (true|false olmalı)"
     validate_uint "$SELFUPDATE_KEEP_BACKUPS" 1000 \
         || error "Geçersiz SELFUPDATE_KEEP_BACKUPS: ${SELFUPDATE_KEEP_BACKUPS} (1-1000 arası tam sayı)"
     (( SELFUPDATE_KEEP_BACKUPS >= 1 )) \
@@ -1219,10 +1253,12 @@ read_credentials() {
     DOMAIN="" SAFE_NAME="" WEB_USER="" PHP_VERSION=""
     DB_NAME="" DB_USER="" DB_PASS=""
     REDIS_USER="" REDIS_PASS="" REDIS_PREFIX=""
+    # shellcheck disable=SC2034  # çağıran modüller okur (lib/domain.sh)
+    REDIS_WS_PASS=""
     read_kv_file "$creds_file" \
         DOMAIN SAFE_NAME WEB_USER PHP_VERSION \
         DB_NAME DB_USER DB_PASS \
-        REDIS_USER REDIS_PASS REDIS_PREFIX
+        REDIS_USER REDIS_PASS REDIS_PREFIX REDIS_WS_PASS
 }
 
 # Domain için doğrulanmış PHP versiyonu döndür.
@@ -1459,6 +1495,27 @@ resource_profile_load() {
 #     AÇIKÇA bildirilmelidir (bkz. çağıran taraflardaki warn metinleri:
 #     lib/domain.sh per-domain, lib/init.sh sunucu-geneli — BİR KEZ).
 
+# Admin parolası yalnız 127.0.0.1:6379'u dinleyen TEK süreç redis-server
+# servisinin MainPID'i ise gönderilir (kiracı Redis kapalıyken portu bağlayıp
+# parolayı çalamaz). PREDİKAT: 0=doğrulandı, 1=doğrulanamadı (fail-closed).
+_redis_listener_trusted() {
+    local out main nlines npids pid
+    out=$(ss -H -ltnp 'sport = :6379' 2>/dev/null) || out=""
+    # Yalnız redis-cli'nin bağlandığı adresler sayılır; başka adreste (ör. 127.0.0.2) dinleyen
+    # kiracı bu kontrolü tetikleyip hizmeti kesemez. Ayrışamayan satır düşer => nlines=0 => ret.
+    out=$(printf '%s\n' "$out" | grep -E '[[:space:]](127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]|\[::ffff:127\.0\.0\.1\]):6379[[:space:]]' || true)
+    nlines=$(printf '%s\n' "$out" | grep -c . || true)
+    npids=$(printf '%s\n' "$out" | grep -c 'pid=[0-9]' || true)
+    pid=$(printf '%s\n' "$out" | grep -o 'pid=[0-9]*' | sort -u | cut -d= -f2 | paste -sd, - || true)
+    main=$(systemctl show -p MainPID --value redis-server 2>/dev/null || true)
+    [[ "$main" =~ ^[1-9][0-9]*$ ]] || main=$(systemctl show -p MainPID --value redis 2>/dev/null || true)
+    if [[ "$main" =~ ^[1-9][0-9]*$ && "$nlines" -ge 1 && "$npids" == "$nlines" && "$pid" == "$main" ]]; then
+        return 0
+    fi
+    security_event "Redis admin parolası GÖNDERİLMEDİ: 127.0.0.1:6379 dinleyicisi redis-server servisinin ana süreci olarak doğrulanamadı"
+    return 1
+}
+
 # Redis sunucu (MAJOR, MINOR) sürüm ÇİFTİNİ tespit eder.
 #
 # BUG 1 DÜZELTMESİ (GERÇEK Ubuntu 22.04 VM'de coordinator tarafından
@@ -1509,6 +1566,7 @@ _redis_version_pair() {
     fi
 
     if [[ -n "$redis_admin_pass" ]]; then
+        _redis_listener_trusted || return 1
         out=$(REDISCLI_AUTH="$redis_admin_pass" redis-cli --user admin --no-auth-warning INFO server 2>/dev/null | grep -m1 '^redis_version:')
     else
         out=$(redis-cli INFO server 2>/dev/null | grep -m1 '^redis_version:')
@@ -1550,6 +1608,18 @@ _redis_channel_isolation_mode() {
         else
             echo "unsupported"
         fi
+    else
+        echo "unknown"
+    fi
+}
+
+# PUBSUB alt komutlarını kapatan '-pubsub|channels' söz dizimi Redis 7.0'da geldi; 6.x'te
+# ACL dosyasında söz dizimi hatası verip Redis'in açılmasını engelleyebilir. Yalnız ölçülmüş
+# major >= 7 'supported' sayılır; eski ya da ölçülemeyen sürümde 'unsupported'/'unknown'.
+_redis_pubsub_acl_mode() {
+    local major="$1"
+    if [[ "$major" =~ ^[0-9]+$ ]]; then
+        if (( major >= 7 )); then echo "supported"; else echo "unsupported"; fi
     else
         echo "unknown"
     fi
@@ -1603,6 +1673,7 @@ _redis_channel_isolation_mode() {
 _redis_acl_load() {
     local admin_pass="$1"
     local out rc
+    _redis_listener_trusted || return 1
     out=$(REDISCLI_AUTH="$admin_pass" redis-cli --user admin --no-auth-warning ACL LOAD 2>&1)
     rc=$?
     # rc'ye TEK BAŞINA GÜVENİLMEZ (yukarıdaki NEDEN VAR notuna bkz.) — çıktı
@@ -1615,6 +1686,73 @@ _redis_acl_load() {
         return 1
     fi
     return 0
+}
+
+_redis_admin_pass() {
+    [[ -f "${SRVCTL_CONF:-}" ]] || return 0
+    grep "^REDIS_ADMIN_PASS=" "$SRVCTL_CONF" 2>/dev/null | cut -d= -f2 || true
+}
+
+# users.acl'e dokunmadan ÖNCE, ACL bölümünün başında BİR KEZ çağrılır. Admin parolası varken
+# dinleyici doğrulanamıyorsa 1 döner; çağıran dosyaya hiç dokunmaz (kiracı portu bağlayıp
+# diskteki ACL'i zayıf sürümle yazdıramaz). Parola yoksa kontrol edilecek bir sır yoktur: 0.
+_redis_acl_gate() {
+    if [[ -n "$(_redis_admin_pass)" ]]; then
+        _redis_listener_trusted
+    fi
+}
+
+# ACL LOAD öncesi users.acl kopyası (yol stdout'a; admin parolası/dosya yoksa boş). Kopya tüm alanların
+# Redis parolalarını taşır: yalnız kök-yalnız durum dizininde (/tmp değil) açılır, çağıran her çıkışta siler. Çağıran,
+# 'ACL LOAD' başarısızsa dosyayı bununla geri yüklemek için _redis_acl_load_or_restore'a verir.
+_redis_acl_snapshot() {
+    local acl="${SRVCTL_REDIS_ACL_FILE:-/etc/redis/users.acl}" snap
+    [[ -n "$(_redis_admin_pass)" && -f "$acl" ]] || return 0
+    _dir_root_only "$SRVCTL_STATE_DIR" \
+        || { warn "users.acl kopyası REDDEDİLDİ: '${SRVCTL_STATE_DIR}' kök-yalnız değil"; return 1; }
+    snap=$(mktemp "${SRVCTL_STATE_DIR}/.users.acl.XXXXXX") || return 1
+    cat "$acl" > "$snap" || { rm -f -- "$snap"; return 1; }
+    printf '%s' "$snap"
+}
+
+# _redis_acl_load + başarısızlıkta users.acl'i kopyasına döndürme: dosya ile canlı kural kümesi
+# ayrışık kalmaz (sonraki yeniden başlatmada bozuk satır canlıya dönmez). Kopya her halde silinir.
+_redis_acl_load_or_restore() {
+    local admin_pass="$1" snap="${2:-}" acl="${SRVCTL_REDIS_ACL_FILE:-/etc/redis/users.acl}"
+    if _redis_acl_load "$admin_pass"; then
+        [[ -z "$snap" ]] || rm -f -- "$snap"
+        return 0
+    fi
+    if [[ -n "$snap" && -f "$snap" ]]; then
+        if cat "$snap" > "$acl"; then
+            warn "users.acl ACL LOAD öncesi haline döndürüldü (dosya ile canlı kurallar tutarlı): ${acl}"
+        else
+            security_event "users.acl önceki haline DÖNDÜRÜLEMEDİ — dosya ile canlı Redis kuralları AYRIŞTI: ${acl}"
+        fi
+        rm -f -- "$snap"
+    fi
+    return 1
+}
+
+# Canlı ACL'de 'default' kullanıcısı kapalı mı (dosya metnine değil çalışan sunucuya sorulur)?
+# 0 = kapalı, 1 = AÇIK, 2 = doğrulanamadı (parola yok, dinleyici güvenilmez, yanıt okunamadı).
+_redis_default_user_off() {
+    local pass out line in_flags=false
+    pass=$(_redis_admin_pass)
+    [[ -n "$pass" ]] || return 2
+    _redis_listener_trusted || return 2
+    out=$(REDISCLI_AUTH="$pass" redis-cli --user admin --no-auth-warning ACL GETUSER default 2>/dev/null) || return 2
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        line="${line//\"/}"
+        if [[ "$line" == flags ]]; then in_flags=true; continue; fi
+        $in_flags || continue
+        case "$line" in
+            off) return 0 ;;
+            on)  return 1 ;;
+        esac
+    done <<< "$out"
+    return 2
 }
 
 # ─── Per-Domain Meta (sır değil) ───
@@ -1636,20 +1774,59 @@ read_meta() {
     read_kv_file "$meta_file" RATE_PROFILE SENSITIVE_PATHS
 }
 
+# Yol gerçek bir dizin mi, kök (ya da çağıran) sahipli mi ve grup/diğer yazamaz mı?
+# Kök, kiracının değiştirebildiği bir dizine yazmadan/izlemeden önce bunu sorar.
+_dir_root_only() {
+    local p="$1" owner mode self="${_SRVCTL_SELF_USER:=$(command id -un)}"
+    [[ -d "$p" && ! -L "$p" ]] || return 1
+    owner="$(_stat_owner "$p")" || return 1
+    [[ "$owner" == "root" || "$owner" == "$self" ]] || return 1
+    mode="$(_stat_mode "$p")" || return 1
+    mode="${mode: -2}"
+    (( (${mode:0:1} & 2) == 0 && (${mode:1:1} & 2) == 0 ))
+}
+
+# Yolun base'ten itibaren herhangi bir bileşeni sembolik bağ mı? (0 = bağ var)
+_domain_fs_path_has_symlink() {
+    local base="$1" path="$2" p="$1" c
+    local -a comps=()
+    [[ -L "$base" ]] && return 0
+    [[ "$path" == "$base" ]] && return 1
+    IFS=/ read -r -a comps <<< "${path#"${base}"/}"
+    for c in ${comps[@]+"${comps[@]}"}; do
+        p="${p}/${c}"
+        [[ -L "$p" ]] && return 0
+    done
+    return 1
+}
+
 # Meta dosyasına key=value ekle/güncelle (yoksa oluştur)
+# Alan dizini kök-yalnız değilse ya da meta bir sembolik bağ/düz olmayan dosyaysa REDDEDER;
+# yeni içerik alan dizininde tahmin edilemez adlı geçici dosyaya yazılıp rename ile yerleşir
+# (hedef bağı izlenmez, sarkan '.tmp' bağı kullanılmaz).
 write_meta() {
     local domain="$1" key="$2" value="$3"
-    local meta_file="${WEB_ROOT}/${domain}/.srvctl-meta"
+    local base="${WEB_ROOT}/${domain}"
+    local meta_file="${base}/.srvctl-meta" tmp
+    if ! _dir_root_only "$base"; then
+        security_event "write_meta REDDEDİLDİ (${domain}): alan dizini kök sahipli/grup-diğer yazılamaz değil — önce 'srvctl security harden-fs ${domain} --apply'"
+        return 1
+    fi
+    if [[ -L "$meta_file" ]] || { [[ -e "$meta_file" ]] && [[ ! -f "$meta_file" ]]; }; then
+        security_event "write_meta REDDEDİLDİ (${domain}): '${meta_file}' sembolik bağ ya da düz dosya değil"
+        return 1
+    fi
+    tmp="$(mktemp "${meta_file}.XXXXXX")" || return 1
     # Mevcut anahtarı çıkar (varsa), sonra TIRNAKSIZ (%s=%s) yeniden ekle —
     # read_kv_file verbatim okur (source/eval yok), bu yüzden %q gerekmez.
     # sed yerine grep-filtre: keyfi değerlerde (| & \ vb.) ve BSD/GNU sed farkında güvenli.
-    if [[ -f "$meta_file" ]]; then
-        grep -v "^${key}=" "$meta_file" > "${meta_file}.tmp" 2>/dev/null || true
-        mv "${meta_file}.tmp" "$meta_file"
-    fi
-    printf '%s=%s\n' "$key" "$value" >> "$meta_file"
-    chmod 644 "$meta_file" 2>/dev/null || true
-    chown root:root "$meta_file" 2>/dev/null || true
+    {
+        if [[ -f "$meta_file" ]]; then grep -v "^${key}=" "$meta_file" || true; fi
+        printf '%s=%s\n' "$key" "$value"
+    } > "$tmp"
+    chmod 644 "$tmp" 2>/dev/null || true
+    chown root:root "$tmp" 2>/dev/null || true
+    mv -f -- "$tmp" "$meta_file"
 }
 
 # ───────────────────────────────────────────────────────────────

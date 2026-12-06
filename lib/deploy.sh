@@ -16,6 +16,42 @@
 # gerçek bir yazım hatası YOK (bkz. core.sh/load_config — WEB_ROOT orada
 # atanır); uyarı tamamen -x'in dinamik source takibinin yan etkisidir.
 
+# Alan dizinindeki shared/ ve releases/ (varsa) gerçek dizin olmalı: bağ ya da
+# dizin-değil kökün deploy'da başka yola yazmasına/başka yolu silmesine yol açar.
+# Bozuk olanın adını yazar, 1 döner.
+_deploy_layout_bad() {
+    local base="$1" n
+    for n in shared releases; do
+        [[ -e "${base}/${n}" || -L "${base}/${n}" ]] || continue
+        [[ -d "${base}/${n}" && ! -L "${base}/${n}" ]] || { printf '%s' "$n"; return 1; }
+    done
+    return 0
+}
+
+# deploy/rollback kapısı: alan dizini kök-yalnız, shared/releases gerçek dizin; değilse REDDEDER.
+_deploy_assert_root_layout() {
+    local domain="$1" op="$2" bad_leaf
+    _dir_root_only "${WEB_ROOT}/${domain}" \
+        || security_error "${op} REDDEDİLDİ (${domain}): alan dizini kök sahipli/grup-diğer yazılamaz değil — önce 'srvctl security harden-fs ${domain} --apply'"
+    bad_leaf=$(_deploy_layout_bad "${WEB_ROOT}/${domain}") \
+        || security_error "${op} REDDEDİLDİ (${domain}): ${bad_leaf}/ sembolik bağ ya da dizin değil — kaldırın/inceleyin (hiçbir şey yapılmadı)"
+}
+
+# 'deploy prune' DOMAINS= kapısı. Hedefi _deploy_prune ile AYNI kuralla çözer: --all her
+# konumda "hepsi" demektir, yoksa ilk konumsal argüman alandır. Alan yoksa kullanım
+# hatasını _deploy_prune verir.
+_deploy_prune_grant() {
+    local arg domain=""
+    for arg in "$@"; do
+        case "$arg" in
+            --all)    domain="(tüm domainler)"; break ;;
+            apply|-*) ;;
+            *)        [[ -n "$domain" ]] || domain="$arg" ;;
+        esac
+    done
+    [[ -z "$domain" ]] || require_domain_grant "$domain"
+}
+
 cmd_deploy() {
     require_root
     case "${1:-}" in
@@ -23,6 +59,7 @@ cmd_deploy() {
         health)   require_domain_grant "${2:-}"; _deploy_health "${@:2}" ;;
         list)     require_domain_grant "${2:-}"; _deploy_list "${@:2}" ;;
         prune)
+            _deploy_prune_grant "${@:2}"
             # Standalone 'srvctl deploy prune' çağrısı (deploy sonundaki OTOMATİK
             # prune'dan AYRI): --apply verilmişse operatöre gerçek sonucu bildir.
             # (webhook.sh'ın koşulsuz "success" bildirim hatasına karşı deploy.sh
@@ -62,6 +99,7 @@ cmd_deploy() {
 # bin/srvctl 'rollback' komutunu doğrudan buraya yönlendirir
 cmd_rollback() {
     require_root
+    [[ -z "${1:-}" ]] || require_domain_grant "$1"
     _deploy_rollback "$@"
 }
 
@@ -430,7 +468,7 @@ _deploy_civil_epoch() {
 # tolerans yalnız saat senkron sapması için — ötesi sahte sayılır.
 _deploy_is_release_id() {
     local id="$1"
-    [[ "$id" =~ ^([0-9]{4})([0-9]{2})([0-9]{2})_([0-9]{2})([0-9]{2})([0-9]{2})(_[0-9a-f]{6})?$ ]] || return 1
+    [[ "$id" =~ $_DEPLOY_RELEASE_ID_RE ]] || return 1
     local y=$((10#${BASH_REMATCH[1]})) mo=$((10#${BASH_REMATCH[2]})) d=$((10#${BASH_REMATCH[3]}))
     local h=$((10#${BASH_REMATCH[4]})) mi=$((10#${BASH_REMATCH[5]})) s=$((10#${BASH_REMATCH[6]}))
 
@@ -1014,7 +1052,7 @@ _deploy_shared_rel() {
 # yazılmıştır.
 _deploy_env_duplicate_keys() {
     local env_file="$1"
-    [[ -f "$env_file" ]] || return 0
+    [[ "$env_file" == "-" || -f "$env_file" ]] || return 0
     awk '
         /^[[:space:]]*#/ { next }
         /^[[:space:]]*$/ { next }
@@ -1051,8 +1089,10 @@ _deploy_env_key_is_critical() {
 # gibi bayraklar SIR DEĞİLDİR (yalnız prod/dev, true/false) — bunların
 # değeri GÖSTERİLİR (operatöre somut teşhis için gereklidir).
 _deploy_env_key_is_secret() {
-    case "$1" in
-        *SECRET*|*PASSWORD*|*PASS|*_KEY|*TOKEN*|*DSN*|*PASSPHRASE*) return 0 ;;
+    local key_uc
+    key_uc=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+    case "$key_uc" in
+        *SECRET*|*PASSWORD*|*PASS|*_KEY|*_URL|*TOKEN*|*DSN*|*PASSPHRASE*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -1065,8 +1105,10 @@ _deploy_env_key_is_secret() {
 # _deploy_build_env_overrides; bu fonksiyon yalnız TEŞHİS/GÖRÜNÜRLÜK
 # katmanıdır).
 _deploy_env_check_duplicates() {
-    local env_file="$1"
-    [[ -f "$env_file" ]] || return 0
+    local env_file="$1" web_user="${2:-}"
+    [[ -f "$env_file" && ! -L "$env_file" ]] || return 0
+    local content
+    content=$(_deploy_privdrop "$web_user" cat -- "$env_file" 2>/dev/null) || return 0
     local line key lines_str last_line level val
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
@@ -1078,10 +1120,10 @@ _deploy_env_check_duplicates() {
         if _deploy_env_key_is_secret "$key"; then
             val="(gizli değer — log'a yazılmadı)"
         else
-            val=$(sed -n "${last_line}p" "$env_file" 2>/dev/null | sed -E 's/^[^=]*=//')
+            val=$(sed -n "${last_line}p" <<<"$content" 2>/dev/null | sed -E 's/^[^=]*=//')
         fi
         warn "shared/.env içinde MÜKERRER anahtar [${level}]: '${key}' satır(lar) ${lines_str}'da tekrarlanmış — dosya-yükleyicide (Dotenv vb.) GEÇERLİ olan SON tanımdır: satır ${last_line} ('${key}=${val}'). srvctl OTOMATİK SİLME YAPMAZ — muhtemelen bir composer/flex reçetesinin eklediği fazlalık bloğu ELLE kaldırın: ${env_file}"
-    done < <(_deploy_env_duplicate_keys "$env_file")
+    done < <(_deploy_env_duplicate_keys - <<<"$content")
 }
 
 # release/.env'i shared/.env'e BAĞLAR — KOPYALAR, symlink DEĞİL (bkz.
@@ -1113,7 +1155,7 @@ _deploy_env_check_duplicates() {
 _deploy_env_link() {
     local shared_dir="$1" release_dir="$2"
     if [[ -e "${shared_dir}/.env" ]] && _deploy_assert_safe_shared "${shared_dir}/.env"; then
-        if cp -- "${shared_dir}/.env" "${release_dir}/.env"; then
+        if cp -P -T --remove-destination -- "${shared_dir}/.env" "${release_dir}/.env"; then
             success ".env kopyalandı (shared/.env korunuyor — release içi yazılar kalıcı dosyayı etkilemez)"
             return 0
         fi
@@ -1148,19 +1190,22 @@ _deploy_env_link() {
 #
 # PREDİKAT DEĞİL — yan etkisi YOK (yalnız warn), exit ETMEZ.
 _deploy_symfony_detect_poisoned_shared_var() {
-    local shared_dir="$1"
+    local shared_dir="$1" web_user="${2:-}"
     local legacy_cache_dir="${shared_dir}/var/cache"
-    [[ -d "$legacy_cache_dir" ]] || return 0
+    [[ -d "$legacy_cache_dir" && ! -L "$legacy_cache_dir" && ! -L "${shared_dir}/var" ]] || return 0
     local hit
-    hit=$(grep -rl "releases/" -- "$legacy_cache_dir" 2>/dev/null | head -1)
+    hit=$(_deploy_privdrop "$web_user" grep -rl "releases/" -- "$legacy_cache_dir" 2>/dev/null | head -1)
     [[ -n "$hit" ]] || return 0
     warn "shared/var/cache içinde ESKİ (muhtemelen ÖLÜ bir release'e ait) mutlak yol(lar) bulundu — ör. ${hit}. Bu, srvctl'in ARTIK KULLANMADIĞI 'var:var' paylaşım şemasından kalma bir kalıntıdır (bkz. deploy adım 2 yorumu) ve 'MappingException'/'Class DebugBundle not found' sınıfı hatalara yol açabilir. srvctl bunu OTOMATİK SİLMEZ (shared/var/ içinde değerli var/log ya da var/sessions tarihçesi de OLABİLİR). ÖNERİ: değerli bir tarihçe varsa 'shared/var/log' ve 'shared/var/sessions' içeriğini ELLE 'shared/var-log' ve 'shared/var-sessions'a taşıyın, SONRA 'rm -rf ${legacy_cache_dir}' (ya da tamamı için 'rm -rf ${shared_dir}/var') ile eski, artık hiçbir release'e bağlı OLMAYAN paylaşılan cache'i temizleyin."
 }
 
 _deploy_link_shared() {
-    local release_dir="$1" shared_dir="$2" rel_path="$3" shared_subdir="$4"
+    local release_dir="$1" shared_dir="$2" rel_path="$3" shared_subdir="$4" web_user="$5"
     local shared_target="${shared_dir}/${shared_subdir}"
     local release_target="${release_dir}/${rel_path}"
+
+    _domain_fs_path_has_symlink "$release_dir" "${release_dir}/$(dirname "$rel_path")" \
+        && error "release/${rel_path} yolunun üst bileşeni sembolik bağ (repodan geldi) — deploy reddedildi (kök bağı izlemez)"
 
     if [[ -d "$shared_target" ]]; then
         _deploy_assert_safe_shared "$shared_target" \
@@ -1177,14 +1222,14 @@ _deploy_link_shared() {
         if [[ -e "$shared_target" || -L "$shared_target" ]]; then
             error "shared/${shared_subdir} beklenmeyen bir öğe (symlink/dosya, dizin değil) — deploy reddedildi (chown -R yetki-yükseltme riski)"
         fi
-        mkdir -p "$(dirname "$shared_target")" \
+        _deploy_privdrop "$web_user" mkdir -p "$(dirname "$shared_target")" \
             || error "shared/${shared_subdir} için üst dizin oluşturulamadı"
         # 'cp -r' dönüş değeri ARTIK kontrol ediliyor (bkz. H1): eskiden
         # (errexit devre dışı olduğundan) disk dolarsa/izin hatası olursa
         # KISMİ bir kopya sessizce bırakılıp devam ediliyor, sonra orijinal
         # (release_target) SİLİNİYORDU — veri kaybı, "success" ile raporlanan
         # bir deploy'da.
-        cp -r -- "$release_target" "$shared_target" \
+        _deploy_privdrop "$web_user" cp -r -P -- "$release_target" "$shared_target" \
             || error "shared/${shared_subdir} bootstrap kopyalaması başarısız (disk dolu olabilir) — deploy durduruldu, release SİLİNMEDİ: ${release_target}"
         _deploy_assert_safe_shared "$shared_target" \
             || error "shared/${shared_subdir} kopyalama sonrası symlink'e dönüştü (TOCTOU?) — deploy reddedildi"
@@ -1385,7 +1430,8 @@ _deploy_build() {
                 # YALNIZ bu release'in KENDİ yerel dizinini temizler —
                 # başka bir release'e/paylaşılan bir dizine ASLA dokunmaz.
                 if [[ "$chroot_active" == "true" ]]; then
-                    rm -f -- "${release_dir}/bootstrap/cache/"*.php 2>/dev/null || true
+                    # shellcheck disable=SC2016  # betik METNİ web kullanıcısının kabuğunda genişler
+                    _deploy_privdrop "$web_user" bash -c 'rm -f -- "$1/bootstrap/cache/"*.php' _ "$release_dir" 2>/dev/null || true
                     info "Chroot aktif — bootstrap/cache manifest'leri temizlendi (framework chroot içinde yeniden üretecek)"
                 fi
 
@@ -1460,7 +1506,8 @@ _deploy_build() {
                 # olduğundan bu satır YALNIZ bu release'i etkiler — yapısal
                 # olarak başka bir release'e/canlı siteye SIZMA İMKANSIZ.
                 if [[ "$chroot_active" == "true" ]]; then
-                    rm -rf -- "${release_dir}/var/cache/prod/"* 2>/dev/null || true
+                    # shellcheck disable=SC2016  # betik METNİ web kullanıcısının kabuğunda genişler
+                    _deploy_privdrop "$web_user" bash -c 'rm -rf -- "$1/var/cache/prod/"*' _ "$release_dir" 2>/dev/null || true
                     info "Chroot aktif — Symfony var/cache/prod temizlendi (framework chroot içinde yeniden üretecek)"
                 fi
 
@@ -1538,10 +1585,12 @@ _deploy_restart_workers() {
 # YAZILMAZ; composer'ın kendisi zaten dosyayı asıl doğru şekilde ayrıştırıp
 # gerekirse kendi hatasını verecektir — burası yalnız ERKEN UYARI katmanıdır).
 _deploy_composer_php_constraint() {
-    local composer_json="$1"
-    [[ -f "$composer_json" ]] || return 0
+    local composer_json="$1" web_user="${2:-}"
+    [[ -f "$composer_json" && ! -L "$composer_json" ]] || return 0
+    local content
+    content=$(_deploy_privdrop "$web_user" cat -- "$composer_json" 2>/dev/null) || return 0
     if command -v jq &>/dev/null; then
-        jq -r '.require.php // empty' "$composer_json" 2>/dev/null
+        jq -r '.require.php // empty' <<<"$content" 2>/dev/null
         return 0
     fi
     awk '
@@ -1555,7 +1604,7 @@ _deploy_composer_php_constraint() {
             done = 1
             exit
         }
-    ' "$composer_json" 2>/dev/null
+    ' <<<"$content" 2>/dev/null
 }
 
 # Tek bir kısıt token'ını (>=8.4.1, ^8.2, ~8.2, 8.2.*, 8.2 gibi) ayrıştırır.
@@ -1844,7 +1893,7 @@ _deploy_composer_install() {
     #     YANLIŞ PHP'yle sessizce "başarılı" görünüp asıl patlamanın
     #     framework build adımında geç ve belirsiz bir mesajla üretilmesi
     #     ENGELLENİR (bkz. yukarıdaki kök-neden notu).
-    local php_constraint; php_constraint=$(_deploy_composer_php_constraint "${release_dir}/composer.json")
+    local php_constraint; php_constraint=$(_deploy_composer_php_constraint "${release_dir}/composer.json" "$web_user")
     if [[ -n "$php_constraint" ]]; then
         local php_req_rc=0
         _deploy_php_satisfies "$php_version" "$php_constraint" || php_req_rc=$?
@@ -1859,8 +1908,8 @@ _deploy_composer_install() {
     composer_bin=$(command -v composer) \
         || error "composer.json var ama composer kurulu değil — deploy reddedildi (vendor/ olmadan release canlıya alınamaz)"
 
-    mkdir -p "${composer_home}/cache"
-    chown -R "${web_user}:${web_user}" "${composer_home}"
+    _deploy_privdrop "$web_user" mkdir -p "${composer_home}/cache" \
+        || error "composer_home oluşturulamadı: ${composer_home}"
 
     # composer'ın TAM çıktısı (stdout+stderr) 'tee' ile HEM operatöre CANLI
     # gösterilir HEM de bir log dosyasına yakalanır — BUG A'nın "could not
@@ -1872,7 +1921,7 @@ _deploy_composer_install() {
     # aşağıdaki 'if ! pipeline' composer'ın KENDİ çıkış kodunu yansıtır
     # (tee neredeyse her zaman 0 döner).
     local composer_log
-    composer_log=$(mktemp "${composer_home}/.composer-log.XXXXXX" 2>/dev/null) || composer_log="/dev/null"
+    composer_log=$(_deploy_privdrop "$web_user" mktemp "${composer_home}/.composer-log.XXXXXX" 2>/dev/null) || composer_log="/dev/null"
 
     # GÜVENLİK DÜZELTMESİ (bkz. _deploy_build_env_overrides yorumu — gerçek
     # VM bug'ı, symfony/demo + PHP 8.4): APP_ENV/APP_DEBUG'ı GERÇEK ortam
@@ -1894,7 +1943,7 @@ _deploy_composer_install() {
                     ${fw_env[@]+"${fw_env[@]}"} \
                 "$php_bin" "$composer_bin" install --working-dir="${release_dir}" \
                     --no-dev --optimize-autoloader --no-interaction --no-progress \
-                2>&1 | tee "$composer_log"
+                2>&1 | _deploy_privdrop "$web_user" tee "$composer_log"
         then
             rm -f "$composer_log"
             error "Composer install başarısız — deploy durduruldu (release canlıya alınmadı: ${release_dir})"
@@ -1910,10 +1959,10 @@ _deploy_composer_install() {
         # koyulur.
         warn "composer ikili dosyası tanınan bir PHP betiği/phar değil (${composer_bin}) — PHP sürümü PATH shim ile zorlanıyor"
         local composer_shim
-        composer_shim=$(mktemp -d "${composer_home}/.php-shim.XXXXXX" 2>/dev/null) \
+        composer_shim=$(_deploy_privdrop "$web_user" mktemp -d "${composer_home}/.php-shim.XXXXXX" 2>/dev/null) \
             || error "Composer PHP-sürüm shim dizini oluşturulamadı"
-        ln -sf "$php_bin" "${composer_shim}/php"
-        chown -R "${web_user}:${web_user}" "$composer_shim"
+        _deploy_privdrop "$web_user" ln -sf "$php_bin" "${composer_shim}/php" \
+            || error "Composer PHP-sürüm shim bağı kurulamadı"
         if ! _deploy_privdrop "$web_user" \
                 env HOME="$composer_home" COMPOSER_HOME="$composer_home" \
                     COMPOSER_CACHE_DIR="${composer_home}/cache" \
@@ -1921,7 +1970,7 @@ _deploy_composer_install() {
                     ${fw_env[@]+"${fw_env[@]}"} \
                 "$composer_bin" install --working-dir="${release_dir}" \
                     --no-dev --optimize-autoloader --no-interaction --no-progress \
-                2>&1 | tee "$composer_log"
+                2>&1 | _deploy_privdrop "$web_user" tee "$composer_log"
         then
             rm -rf -- "$composer_shim"
             rm -f "$composer_log"
@@ -1938,7 +1987,8 @@ _deploy_composer_install() {
     #     adım başarılı olduğundan) bu ifade varsa GERÇEK bağımlılık ağacı
     #     ÇÖZÜLEMEMİŞTİR — composer'ın KENDİ ifadesi olduğundan en güvenilir
     #     sinyal budur, KOŞULSUZ hataya çevrilir.
-    if grep -q "could not be resolved to an installable set of packages" "$composer_log" 2>/dev/null; then
+    if [[ -f "$composer_log" && ! -L "$composer_log" ]] \
+        && _deploy_privdrop "$web_user" grep -q "could not be resolved to an installable set of packages" "$composer_log" 2>/dev/null; then
         rm -f "$composer_log"
         error "Composer 'başarılı' göründü (çıkış kodu 0) ama kendi çıktısında 'could not be resolved' hatası var — composer.json bağımlılıkları GERÇEKTEN çözülemedi. Bu genellikle composer 2.10+'ın güvenlik-danışmanlığı (security advisory) politikasının ('policy.advisories.block') bir paket sürümünü KURULMASINI ENGELLEMESİNDEN kaynaklanır. srvctl bu politikayı KENDİLİĞİNDEN GEVŞETMEZ (danışmanlığı olan bir paketi sessizce kurmak bu projenin tehdit modeline aykırıdır) — composer.json/composer.lock'taki sürüm kısıtlarını güvenli bir sürüme güncelleyip tekrar deneyin. Deploy durduruldu, release canlıya alınmadı: ${release_dir}"
     fi
@@ -1980,6 +2030,7 @@ _deploy_run() {
 
     [[ -z "$domain" ]] && error "Kullanım: srvctl deploy <domain> [branch] [--dry-run]"
     domain_exists "$domain" || error "Domain bulunamadı: ${domain}"
+    _deploy_assert_root_layout "$domain" deploy
 
     _deploy_lock "$domain"
 
@@ -2276,25 +2327,27 @@ _deploy_run() {
     mkdir -p "${shared_dir}"
     # GÜVENLİK DÜZELTMESİ — bkz. _deploy_env_link yorumu: release/.env artık
     # shared/.env'e SYMLINK DEĞİL, bir KOPYADIR.
-    _deploy_env_link "$shared_dir" "$release_dir" || true
     # GÜVENLİK: shared/.env'de (ÖNCEKİ bir bozulmadan kalma) MÜKERRER bir
     # anahtar varsa operatöre AÇIKÇA bildir — kopya yeni yazılmayı
     # ENGELLESE de, ZATEN BOZULMUŞ kurulumlarda dosya hâlâ bozuk kalabilir
-    # (bu fonksiyon TEŞHİS içindir, otomatik düzeltme YAPMAZ).
-    _deploy_env_check_duplicates "${shared_dir}/.env"
+    # (bu fonksiyon TEŞHİS içindir, otomatik düzeltme YAPMAZ). Yalnız
+    # .env güvenle kopyalandıysa ve web kullanıcısı kimliğiyle okunur (kök bağ izlemez).
+    if _deploy_env_link "$shared_dir" "$release_dir"; then
+        _deploy_env_check_duplicates "${shared_dir}/.env" "$web_user"
+    fi
     # DOĞRULUK: Symfony'de ESKİ 'var:var' paylaşım şemasından (bkz.
     # yukarıdaki shared_pairs yorumu) kalma ZEHİRLENMİŞ bir 'shared/var/cache'
     # varsa operatöre AÇIKÇA bildir (bu fonksiyon da TEŞHİS içindir, otomatik
     # SİLME yapmaz).
     if [[ "$FRAMEWORK" == "symfony" ]]; then
-        _deploy_symfony_detect_poisoned_shared_var "$shared_dir"
+        _deploy_symfony_detect_poisoned_shared_var "$shared_dir" "$web_user"
     fi
 
     local pair rel_path shared_subdir rc
     for pair in "${shared_pairs[@]}"; do
         rel_path="${pair%%:*}"; shared_subdir="${pair#*:}"
         rc=0
-        _deploy_link_shared "$release_dir" "$shared_dir" "$rel_path" "$shared_subdir" || rc=$?
+        _deploy_link_shared "$release_dir" "$shared_dir" "$rel_path" "$shared_subdir" "$web_user" || rc=$?
         if [[ "$rc" == "0" ]]; then
             success "shared/${shared_subdir} bağlandı"
         fi
@@ -2335,8 +2388,9 @@ _deploy_run() {
         if [[ -d "${shared_dir}/${shared_subdir}" ]]; then
             _deploy_assert_safe_shared "${shared_dir}/${shared_subdir}" \
                 || error "shared/${shared_subdir} bir symlink — deploy reddedildi (chown -R yetki-yükseltme riski)"
-            chmod -R 770 "${shared_dir}/${shared_subdir}"
             chown -Rh "${web_user}:${web_user}" "${shared_dir}/${shared_subdir}"
+            _deploy_privdrop "$web_user" chmod -R 770 "${shared_dir}/${shared_subdir}" \
+                || error "shared/${shared_subdir} izinleri ayarlanamadı — deploy durduruldu"
         fi
     done
     success "İzinler ayarlandı"
@@ -2552,6 +2606,7 @@ _deploy_rollback() {
     local domain="${1:-}"
     [[ -z "$domain" ]] && error "Kullanım: srvctl rollback <domain>"
     domain_exists "$domain" || error "Domain bulunamadı: ${domain}"
+    _deploy_assert_root_layout "$domain" rollback
 
     _deploy_lock "$domain"
 
@@ -2693,8 +2748,16 @@ _deploy_prune_one() {
     domain_exists "$domain" || { warn "Domain yok: ${domain}"; return 0; }
 
     local base="${WEB_ROOT}/${domain}"
-    local releases="${base}/releases"
+    local releases="${base}/releases" bad_leaf
+    if [[ "$mode" != "dry" ]] && ! bad_leaf=$(_deploy_layout_bad "$base"); then
+        security_event "prune REDDEDİLDİ (${domain}): ${bad_leaf}/ sembolik bağ ya da dizin değil — kaldırın/inceleyin (hiçbir release silinmedi)"
+        return 0
+    fi
     [[ -d "$releases" && ! -L "$releases" ]] || return 0
+    if [[ "$mode" != "dry" ]] && ! _dir_root_only "$base"; then
+        security_event "prune REDDEDİLDİ (${domain}): alan dizini kök sahipli/grup-diğer yazılamaz değil — önce 'srvctl security harden-fs ${domain} --apply' (hiçbir release silinmedi)"
+        return 0
+    fi
 
     # KANONİK kök: canlı release 'readlink -f' ile kanonikleşiyor. WEB_ROOT'un
     # herhangi bir üst dizini symlink ise (macOS /var, ya da /var/www'yi başka

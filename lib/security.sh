@@ -567,6 +567,56 @@ _check_lock_dir_ownership() {
     esac
 }
 
+# <hedef> (dosya ya da dizin) içinde <desen>e uyan satır kiracı ağacını (${WEB_ROOT}/) gösteriyor mu?
+# Dönüş: 0 gösteriyor, 1 temiz, 2 okunamadı (yok/izin hatası/sembolik bağ: kök yapılandırması bağ izlemez).
+_log_paths_scan() {
+    local re="$1" target="$2" out rc
+    [[ -L "$target" ]] && return 2
+    out="$(grep -rhE -- "$re" "$target" 2>/dev/null)"; rc=$?
+    [[ "$out" == *"${WEB_ROOT}/"* ]] && return 0
+    (( rc > 1 )) && return 2
+    return 1
+}
+
+# Kökün açtığı günlükler (nginx access/error, FPM master/access/slow) kiracı ağacında (${WEB_ROOT}/...) ise FAIL.
+# nginx vhost'u, alanın custom.d dizini ve FPM konfigi denetlenir; bunlardan biri okunamazsa PASS verilmez, FAIL (fail-closed).
+# logrotate dosyası yoksa WARN.
+# Kullanım: _check_log_paths <on_pass> <on_fail> <on_warn> <domain> <sname> <php_ver>
+# Test dikişleri: SITES_AVAILABLE, SRVCTL_NGINX_CUSTOM_DIR, SRVCTL_FPM_DIR, SRVCTL_PHP_ETC, SRVCTL_LOGROTATE_DIR.
+_check_log_paths() {
+    local on_pass="$1" on_fail="$2" on_warn="$3" domain="$4" sname="$5" php_ver="$6"
+    local vhost="${SITES_AVAILABLE:-/etc/nginx/sites-available}/${domain}.conf"
+    local custom="${SRVCTL_NGINX_CUSTOM_DIR:-/etc/nginx/custom.d}/${sname}"
+    local nginx_re='^[[:space:]]*(access_log|error_log)[[:space:]]'
+    local fpm_re='^(error_log|access\.log|slowlog)[[:space:]]*='
+    local pool conf rc open=0 unreadable="" pool_seen=0
+
+    _log_paths_scan "$nginx_re" "$vhost"; rc=$?
+    case "$rc" in 0) open=1 ;; 2) unreadable+=" ${vhost}" ;; esac
+    if [[ -e "$custom" || -L "$custom" ]]; then
+        _log_paths_scan "$nginx_re" "$custom"; rc=$?
+        case "$rc" in 0) open=1 ;; 2) unreadable+=" ${custom}" ;; esac
+    fi
+    for pool in "${SRVCTL_FPM_DIR:-/etc/srvctl/fpm}/${sname}.conf" \
+                "${SRVCTL_PHP_ETC:-/etc/php}/${php_ver}/fpm/pool.d/${sname}.conf"; do
+        [[ -e "$pool" || -L "$pool" ]] || continue
+        pool_seen=1
+        _log_paths_scan "$fpm_re" "$pool"; rc=$?
+        case "$rc" in 0) open=1 ;; 2) unreadable+=" ${pool}" ;; esac
+    done
+    (( pool_seen )) || unreadable+=" ${SRVCTL_FPM_DIR:-/etc/srvctl/fpm}/${sname}.conf"
+
+    if (( open )); then
+        "$on_fail" "${domain}: kök günlükleri kiracı ağacını gösteriyor (${WEB_ROOT}/${domain}/logs) — 'srvctl domain repair ${domain}' çalıştırın"
+    elif [[ -n "$unreadable" ]]; then
+        "$on_fail" "${domain}: kök günlük yolları denetlenemedi, okunamayan/eksik yapılandırma:${unreadable} — 'srvctl domain repair ${domain}' çalıştırın"
+    else
+        "$on_pass" "${domain}: kök günlükleri kiracı ağacının dışında"
+    fi
+    conf="${SRVCTL_LOGROTATE_DIR:-/etc/logrotate.d}/srvctl-${sname}"
+    [[ -f "$conf" ]] || "$on_warn" "${domain}: logrotate dosyası yok (${conf}) — 'srvctl domain repair ${domain}' üretir"
+}
+
 # ───────────────────────────────────────────────────────────────
 #  Cross-module yükleyici: harden-fs/harden-fpm domain.sh'taki
 #  _domain_fs_plan / _domain_apply_fs_ownership / _fs_record_before /
@@ -645,7 +695,7 @@ _meta_known_keys() {
     # auth arkasındaki staging site 401 döndüğünde). Whitelist'te olmazsa
     # 'harden-fs --apply' bu satırı SESSİZCE atar, operatörün ayarı kaybolur
     # ve bir sonraki deploy YİNE otomatik rollback tetikler.
-    echo "RATE_PROFILE SENSITIVE_PATHS FRAMEWORK RUN_MIGRATIONS KEEP_GIT REDIS_SCRIPTING REDIS_CHANNEL_ISOLATION ISOLATED_FPM RESOURCE_PROFILE HEALTH_OK_CODES"
+    echo "RATE_PROFILE SENSITIVE_PATHS FRAMEWORK RUN_MIGRATIONS KEEP_GIT REDIS_SCRIPTING REDIS_CHANNEL_ISOLATION ISOLATED_FPM WORKER_COMMAND RESOURCE_PROFILE HEALTH_OK_CODES"
 }
 
 # Anahtar bilinen listede mi? (PREDİKAT: 0=evet)
@@ -699,6 +749,9 @@ _meta_validate_value() {
             done
             return 0
             ;;
+        # CI4 özel worker komutu — core.sh/validate_worker_command (yazma ve
+        # render ile AYNI doğrulayıcı). Boş = 'command --clear' sonucu, geçerli.
+        WORKER_COMMAND)  [[ -z "$value" ]] || validate_worker_command "$value" ;;
         *)               return 1 ;;
     esac
 }
@@ -713,7 +766,7 @@ _meta_validate_value() {
 # parse edilir — operatöre raporlamak çağıranın işidir).
 _meta_rewrite_whitelist() {
     local meta_file="$1"
-    [[ -f "$meta_file" ]] || { echo "0 0"; return 0; }
+    [[ -f "$meta_file" && ! -L "$meta_file" ]] || { echo "0 0"; return 0; }
 
     local kept=0 dropped=0
     local -a kept_lines=()
@@ -993,6 +1046,7 @@ _security_audit() {
         # bu kontrol yanlış sahipliği/modu ya da yerleştirilmiş bir sembolik
         # bağı FAIL olarak raporlar.
         _check_lock_dir_ownership _pass _fail _warn_result "$domain" "$sname"
+        _check_log_paths _pass _fail _warn_result "$domain" "$sname" "$php_ver"
 
         # Dosya izinleri
         local perm
@@ -1172,6 +1226,10 @@ _harden_fs_dry() {
     local path owner mode
     while IFS='|' read -r path owner mode; do
         [[ -e "$path" ]] || continue
+        if _domain_fs_path_has_symlink "$base" "$path"; then
+            printf '    %s -> ATLANIR (yolda sembolik bağ)\n' "$path"
+            continue
+        fi
         printf '    %s -> %s:%s %s  (mevcut: %s %s)\n' \
             "$path" "$owner" "$owner" "$mode" "$(_stat_owner "$path")" "$(_stat_mode "$path")"
     done < <(_domain_fs_plan "$base" "$web_user" "$framework")
@@ -1201,7 +1259,7 @@ _harden_fs_apply() {
     # 1. Taban model (T1/RC1): base root:root 751 + chroot sistem dizinleri +
     #    kontrol dosyaları + genel leaf'ler (public_html/private/logs/tmp/
     #    sessions/private/writable).
-    _domain_apply_fs_ownership "$base" "$web_user"
+    _domain_apply_fs_ownership "$base" "$web_user" || return 1
 
     # 2. Framework'e özgü shared/ satırları (Laravel storage/, Symfony var/,
     #    CI4 writable/, .env). _domain_apply_fs_ownership bunları HARDCODED
@@ -1213,9 +1271,7 @@ _harden_fs_apply() {
     local framework; framework=$(_domain_read_framework "$domain")
     local path owner mode
     while IFS='|' read -r path owner mode; do
-        [[ -e "$path" ]] || continue
-        chown "${owner}:${owner}" "$path" 2>/dev/null || true
-        chmod "$mode" "$path" 2>/dev/null || true
+        _domain_fs_row_apply "$base" "$path" "$owner" "$mode" || return 1
     done < <(_domain_fs_plan "$base" "$web_user" "$framework")
 
     # 3. '.srvctl-meta' İÇERİĞİNİ beyaz liste ile yeniden yaz (O1 TAM kapanışı).
@@ -1252,10 +1308,12 @@ _harden_fs_revert() {
     local rec="${state_dir}/fs-before"
     [[ -f "$rec" ]] || { warn "Geri alma kaydı yok: ${rec} — revert atlandı"; return 0; }
 
+    _fs_revert_gate "$rec" "$domain" || error "harden-fs --revert REDDEDİLDİ: ${domain} — neden yukarıda; alan dizini kök-yalnız değilse önce 'srvctl security harden-fs ${domain} --apply' (geri alma kaydı KORUNDU: ${rec})"
+
     # Marker'ı ÖNCE kaldır: _fs_revert yarıda kalırsa domain 'hardened' işaretli
     # kalmamalı, aksi halde _require_owned_or_warn her komutu tamper sayar.
     rm -f "${state_dir}/hardened"
-    _fs_revert "$rec"
+    _fs_revert "$rec" "$domain" || error "harden-fs --revert tamamlanamadı: ${domain} (yukarıdaki uyarılara bakın) — geri alma kaydı KORUNDU: ${rec}"
     rm -f "$rec"
 
     success "harden-fs geri alındı: ${domain}"
@@ -1341,6 +1399,9 @@ _harden_fpm_apply() {
     local domain="$1" sname php_ver
     sname=$(safe_name "$domain")
     domain_exists "$domain" || { warn "Domain yok: ${domain}"; return 0; }
+    # Sertleştirilmemiş alanda kök, kiracının yazabildiği dizinde '.credentials'/birim dosyası üretmez.
+    _dir_root_only "${WEB_ROOT}/${domain}" \
+        || security_error "harden-fpm REDDEDİLDİ (${domain}): alan dizini kök sahipli/grup-diğer yazılamaz değil — önce 'srvctl security harden-fs ${domain} --apply', sonra harden-fpm"
     # KUSUR 3 (designwestgate.art): '.credentials' hiç yoksa aşağıdaki
     # '_derive_php' -> 'read_credentials' (core.sh) hardened bir domainde
     # fail-closed 'tamper' reddi verip error() ile ÇIKAR — bu tam olarak
@@ -1350,7 +1411,7 @@ _harden_fpm_apply() {
     # çağrı: bu fonksiyonun tek çağıranı '_security_harden_fpm', başında
     # '_security_load_domain_lib' ile lib/domain.sh'ı ZATEN yüklemiş olur
     # (aşağıdaki '_domain_render_fpm_unit' çağrısıyla AYNI ön-koşul).
-    _domain_ensure_credentials "$domain"
+    _domain_ensure_credentials "$domain" || return 1
     php_ver=$(_derive_php "$domain" "${DEFAULT_PHP_VERSION}")
     _domain_render_fpm_unit "$domain" "$php_ver"
 

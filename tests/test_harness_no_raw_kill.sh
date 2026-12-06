@@ -87,7 +87,8 @@ for pair in test_domconf_fm_auth:2 test_domconf_fm_crash:1 test_domconf_fm_f7_em
             test_domconf_fm_f8_stage:1 test_domconf_fm_f9_closure:2 test_domconf_fm_f9_real:1 test_domconf_fm_f9_real_3:1 fm_f9_real_common:2 test_domconf_fm_f9_soft:1 test_domconf_fm_probe_real:1 test_domconf_fm_stale_bk:3; do
     declare_allow "tests/${pair%%:*}.sh:KILL=${pair##*:}"       # öz-sinyal (kanca, test edilen alt kabuğun KENDİ pid'ine: PPID/BASHPID anında yakalanır) ya da lab nginx pid dosyası/holder; sahibi a1
 done
-declare_allow "tests/test_harness_safe_kill.sh:BG=4"            # BİLİNÇLİ izlenmeyen süreçler: yardımcının REDDETMESİ gereken vakaları (kayıtsız canlı pid, sahte lstart/ppid, grup lideri değil); her biri sonra hs_track + hs_kill ile kapatılır, EXIT'te hs_reap
+declare_allow "tests/test_redis_ws_acl.sh:KILL=1"               # kendi başlattığı kimlik doğrulamalı sahte Redis: önce 'shutdown nosave', sonra YALNIZ pid dosyasındaki sürecin komut satırı '--port <test portu>' ise kill
+declare_allow "tests/test_harness_safe_kill.sh:BG=4"           # BİLİNÇLİ izlenmeyen süreçler: yardımcının REDDETMESİ gereken vakaları (kayıtsız canlı pid, sahte lstart/ppid, grup lideri değil); her biri sonra hs_track + hs_kill ile kapatılır, EXIT'te hs_reap
 declare_allow "tests/test_domconf_fm_f7_emergency_2.sh:BG=1"    # kilit tutucu alt kabuğu (H1); test içinde wait'li (a1 sahipli; eski tek dosyada BG=2, bölününce 1+1)
 declare_allow "tests/test_domconf_fm_f7_emergency_3.sh:BG=1"    # yarış alt kabuğu (L5/D01); test içinde wait'li (a1 sahipli)
 declare_allow "tests/test_domconf_fm_f7_real.sh:BG=2"           # python soket tutucu (PF pid dosyasıyla izlenir; holder_down); a1 sahipli

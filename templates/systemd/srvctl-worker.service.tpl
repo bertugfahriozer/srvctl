@@ -1,7 +1,9 @@
-# TOKENS: DOMAIN SAFE_NAME WEB_USER WORKING_DIR WORKER_CMD DOMAIN_ROOT
+# TOKENS: DOMAIN SAFE_NAME WEB_USER WORKING_DIR WORKER_CMD DOMAIN_ROOT RESTART_POLICY
 # Besleyen: lib/domain.sh — _domain_render_worker_unit (satır ~2475).
 # DOMAIN_ROOT = '${WEB_ROOT}/${domain}' render_template çağrısında besleniyor
 # (bkz. ReadWritePaths= yorumu aşağıda — WORKING_DIR tek başına YETERSİZ).
+# RESTART_POLICY: laravel/symfony 'on-failure'; ci4 (beyan edilmiş özel komut,
+# uzun ömürlü daemon) 'always'.
 [Unit]
 Description=srvctl Worker ({{DOMAIN}} / %i)
 Documentation=man:systemd.service(5)
@@ -79,7 +81,11 @@ RestrictSUIDSGID=true
 SystemCallFilter=~kexec_load kexec_file_load reboot swapon swapoff mount umount2 pivot_root init_module finit_module delete_module create_module query_module unshare setns userfaultfd perf_event_open bpf add_key request_key keyctl ptrace process_vm_readv process_vm_writev kcmp lookup_dcookie io_uring_setup io_uring_enter io_uring_register
 SystemCallArchitectures=native
 NoNewPrivileges=true
-Restart=on-failure
+# StartLimitBurst=5 / StartLimitIntervalSec=120 ve RestartSec=5: anında çöken
+# komut 5 başlatmadan (~25 sn) sonra 'start-limit-hit' ile durur — sonsuz
+# yeniden başlatma döngüsü yok; tek bir çökme 5 sn sonra yeniden başlar ve
+# sınırı tüketmez. 'systemctl stop' always'ten etkilenmez.
+Restart={{RESTART_POLICY}}
 RestartSec=5
 
 [Install]

@@ -26,7 +26,7 @@ _srvctl_completions() {
     # 2. seviye — alt komutlar
     case "${COMP_WORDS[1]}" in
         domain)
-            local domain_cmds="add remove list info clone suspend unsuspend php-switch resources reload ini nginx nginx-audit fm-auth fm-up origin-lock fm-root open-basedir staging migrate rate-limit framework repair worker scheduler"
+            local domain_cmds="add remove list info clone suspend unsuspend php-switch resources reload ini nginx nginx-audit fm-auth fm-up origin-lock fm-root open-basedir staging migrate rate-limit framework repair bootid-restore worker scheduler"
             if [[ ${COMP_CWORD} -eq 2 ]]; then
                 COMPREPLY=($(compgen -W "$domain_cmds" -- "$cur"))
             elif [[ ${COMP_CWORD} -eq 3 ]]; then
@@ -70,6 +70,13 @@ _srvctl_completions() {
             elif [[ ${COMP_CWORD} -eq 4 && "${COMP_WORDS[2]}" == "framework" ]]; then
                 # 'domain framework <domain> <deger>' — beyan değeri tamamlama
                 COMPREPLY=($(compgen -W "ci4 laravel symfony none" -- "$cur"))
+            elif [[ ${COMP_CWORD} -eq 4 && "${COMP_WORDS[2]}" == "worker" ]]; then
+                # 'domain worker <domain> <eylem>' — eylem tamamlama
+                # shellcheck disable=SC2207
+                COMPREPLY=($(compgen -W "start stop status enable disable command" -- "$cur"))
+            elif [[ ${COMP_CWORD} -eq 5 && "${COMP_WORDS[2]}" == "worker" && "${COMP_WORDS[4]}" == "command" ]]; then
+                # shellcheck disable=SC2207
+                COMPREPLY=($(compgen -W "--show --clear" -- "$cur"))
             fi
             ;;
         cron)

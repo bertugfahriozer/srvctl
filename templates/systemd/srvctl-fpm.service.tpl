@@ -2,7 +2,7 @@
 # Besleyen: lib/domain.sh — _domain_render_fpm_unit (satır ~522).
 [Unit]
 Description=srvctl PHP-FPM ({{DOMAIN}})
-After=network.target
+After=network.target srvctl-chroot-bootid.service
 # HOST BULGUSU: 'Restart=on-failure' tek başına SINIRSIZ yeniden deneme
 # demektir; config hatasıyla (status=78/CONFIG) başlayamayan unit sonsuz
 # döngüye girer, journal dolar, 'systemctl enable --now' asılı kalır.

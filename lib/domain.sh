@@ -87,6 +87,7 @@ cmd_domain() {
         rate-limit) _domain_rate_limit "${@:2}" ;;
         framework) _domain_framework "${@:2}" ;;
         repair)    _domain_selfupdate_transition_redirect && return 0; _domain_repair "${@:2}" ;;
+        bootid-restore) _domain_bootid_restore ;;
         worker)    _domain_worker "${@:2}" ;;
         scheduler) _domain_scheduler "${@:2}" ;;
         *)
@@ -150,8 +151,9 @@ cmd_domain() {
             echo "                                     sonda include edilir; 'repair' EZMEZ. Dosya"
             echo "                                     İZİN LİSTESİNE (varsayılan ret) uymalıdır; --force"
             echo "                                     YOKTUR. 'sudo -E'. Vhost custom.d'yi include ETMİYORSA"
-            echo "                                     (eski kurulum) komut durur: 'repair' vhost YAZMAZ, çare"
-            echo "                                     DEĞİLDİR; vhost'un server bloğuna elle 'include"
+            echo "                                     (eski kurulum) komut durur:"
+            echo "                                     'repair' vhost'u şablondan yeniden ÜRETMEZ, include eklemez, çare DEĞİLDİR;"
+            echo "                                     vhost'un server bloğuna elle 'include"
             echo "                                     /etc/nginx/custom.d/<safe_name>/*.conf;' ekleyip nginx -t."
             echo "    nginx-audit [<domain>|--all] [--quarantine]"
             echo "                                     custom.d kullanıcı dosyalarını izin listesine karşı"
@@ -215,7 +217,15 @@ cmd_domain() {
             echo "                                     AppArmor (paylaşılan FPM reload/restart), DB yetkisi + parola"
             echo "                                     senkronu, Redis ACL, cgroups slice, FM dosyaları/403 kökü."
             echo "                                     YALNIZ /_fm 403 kökü için: fm-root"
+            echo "    bootid-restore                  Tüm alanların chroot boot_id bağlarını kurar"
+            echo "                                     (açılışta srvctl-chroot-bootid.service çağırır)"
             echo "    worker <domain> <eylem> [ad]    Kuyruk worker'ı yönet (start/stop/status/enable/disable)"
+            echo "    worker <domain> command \"spark <komut> [--bayrak[=değer] ...]\" | --show | --clear"
+            echo "                                     ci4: özel worker komutunu beyan et (ör. WebSocket"
+            echo "                                     daemon'u). Yalnız 'spark' + komut adı + en çok 4"
+            echo "                                     uzun bayrak kabul edilir (kabuk karakteri/yol YASAK);"
+            echo "                                     birim 'worker enable' (çalışıyorsa stop+start) ile"
+            echo "                                     yeniden render edilir; beyan edilen komutta Restart=always."
             echo "    scheduler <domain> <eylem>      Zamanlanmış görev yönet (start/stop/status/enable/disable)"
             echo ""
             return "$_usage_rc"
@@ -223,24 +233,136 @@ cmd_domain() {
     esac
 }
 
+# Chroot'a kök yetkisiyle yazmadan önce hedef zincirindeki her dizin gerçek, kök
+# sahipli ve grup/diğer yazılamaz olmalı; hedef dosya sembolik bağ ya da sert
+# bağlı olamaz. Aksi halde REDDEDİLİR (1). Kiracı bu dizinlere yazamadığından
+# denetim sonrası yarış yok. Eksik dizin tek tek (mkdir -p DEĞİL) yaratılır.
+_chroot_dir_ensure() {
+    local base="$1" rel="$2" p="$1" c
+    local -a comps=()
+    if ! _dir_root_only "$base"; then
+        security_event "chroot REDDEDİLDİ: alan dizini '${base}' kök sahipli/grup-diğer yazılamaz değil"
+        return 1
+    fi
+    IFS=/ read -r -a comps <<< "${rel#/}"
+    for c in ${comps[@]+"${comps[@]}"}; do
+        [[ -n "$c" ]] || continue
+        p="${p}/${c}"
+        if [[ -L "$p" ]] || { [[ -e "$p" ]] && ! _dir_root_only "$p"; }; then
+            security_event "chroot REDDEDİLDİ: '${p}' sembolik bağ ya da kiracının yazabildiği/kök olmayan dizin"
+            return 1
+        fi
+        [[ -e "$p" ]] || mkdir -m 0755 "$p" || return 1
+    done
+}
+
+# Hedef yoksa ya da düz, tek bağlantılı dosyaysa kopyalanır; sembolik bağ, sert bağ, dizin, FIFO
+# gibi başka her şey REDDEDİLİR (cp bunları izler/takılır). '-T' hedefi dizin saymaz,
+# '--remove-destination' hedefi izlemek yerine yeni dosya koyar.
+_chroot_copy_in() {
+    local base="$1" src="$2" dest="${1}${2}"
+    _chroot_dir_ensure "$base" "$(dirname "$src")" || return 1
+    if [[ -L "$dest" ]] || { [[ -e "$dest" ]] && [[ ! -f "$dest" ]]; } \
+        || [[ -n "$(find "$dest" -maxdepth 0 -type f -links +1 2>/dev/null)" ]]; then
+        security_event "chroot REDDEDİLDİ: hedef '${dest}' düz tek dosya değil (sembolik bağ, sert bağ, dizin ya da özel dosya)"
+        return 1
+    fi
+    cp -u -T --remove-destination "$src" "$dest" 2>/dev/null || true
+}
+
+# Chroot'a YALNIZ boot_id dosyası salt okur bağlanır (/proc dizini bağlanmaz). Hedef zinciri
+# _chroot_dir_ensure'den geçer; kalıcılık açılışta çalışan srvctl-chroot-bootid.service ile
+# (srvctl domain bootid-restore → bu ensure); fstab KULLANILMAZ (kiracı yolu izleyen kalıcı bağ olmaz).
+_CHROOT_BOOTID_REL="/proc/sys/kernel/random/boot_id"
+
+# stdout: none | ro | rw  (hedefteki en üstteki bağın durumu; /proc/self/mountinfo alan 5/6)
+_chroot_bootid_state() {
+    local target="$1" mi="${SRVCTL_MOUNTINFO:-/proc/self/mountinfo}" line st=none
+    [[ -r "$mi" ]] || { printf 'none'; return 0; }
+    while IFS= read -r line; do
+        [[ "$line" == *" ${target} "* ]] || continue
+        case "$line" in
+            *" ${target} ro,"*|*" ${target} ro "*) st=ro ;;
+            *) st=rw ;;
+        esac
+    done < "$mi"
+    printf '%s' "$st"
+}
+
+_chroot_bootid_ensure() {
+    local base="$1" target="${1}${_CHROOT_BOOTID_REL}"
+    local src="${SRVCTL_BOOTID_SRC:-/proc/sys/kernel/random/boot_id}"
+    local st owner mode self="${_SRVCTL_SELF_USER:=$(command id -un)}"
+    _chroot_dir_ensure "$base" "${_CHROOT_BOOTID_REL%/*}" || return 1
+    st=$(_chroot_bootid_state "$target")
+    if [[ -L "$target" ]]; then
+        security_event "boot_id bağı REDDEDİLDİ: '${target}' sembolik bağ"
+        return 1
+    fi
+    if [[ "$st" == none ]]; then
+        if [[ -e "$target" ]]; then
+            owner="$(_stat_owner "$target")" || return 1
+            mode="$(_stat_mode "$target")" || return 1
+            mode="${mode: -2}"
+            if [[ ! -f "$target" || -n "$(find "$target" -maxdepth 0 -type f -links +1 2>/dev/null)" \
+                || ! ( "$owner" == "root" || "$owner" == "$self" ) \
+                || $(( (${mode:0:1} & 2) | (${mode:1:1} & 2) )) -ne 0 ]]; then
+                security_event "boot_id bağı REDDEDİLDİ: '${target}' düz/kök sahipli/yazılamaz tek dosya değil"
+                return 1
+            fi
+        else
+            ( umask 022; : > "$target" ) && chmod 0444 "$target" || return 1
+        fi
+        mount --bind "$src" "$target" || return 1
+    fi
+    if [[ "$st" != ro ]]; then
+        if ! mount -o remount,bind,ro,nosuid,nodev,noexec "$target" \
+            || [[ "$(_chroot_bootid_state "$target")" != ro ]]; then
+            umount -l "$target" 2>/dev/null || true
+            security_event "boot_id bağı salt okur yapılamadı: '${target}' — bağ çözüldü"
+            return 1
+        fi
+    fi
+}
+
+# Kökü kiracıya geri veren ve alanı kaldıran yollar önce bunu çağırır: bağ çözülür.
+# Tek yönlü ayrılma: bağ açık dosya tanıtıcısı yüzünden EBUSY vermesin (kiracı tutabilir); salt okur olduğundan
+# ayrılmış bağın tanıtıcıları zararsızdır.
+_chroot_bootid_umount() {
+    local target="${1}${_CHROOT_BOOTID_REL}"
+    [[ "$(_chroot_bootid_state "$target")" != none ]] || return 0
+    if ! umount -l "$target" || [[ "$(_chroot_bootid_state "$target")" != none ]]; then
+        security_event "boot_id bağı çözülemedi: '${target}'"
+        return 1
+    fi
+}
+
+# Açılışta srvctl-chroot-bootid.service çağırır (FPM'den önce): her alan için KORUMALI ensure; reddedilen alan
+# bağsız kalır (fail-closed), diğerleri etkilenmez. Alan adları list_all_domains (validate_domain) kapısından gelir.
+_domain_bootid_restore() {
+    local rdomain bad=0
+    while IFS= read -r rdomain; do
+        domain_exists "$rdomain" || continue
+        _chroot_bootid_ensure "${WEB_ROOT}/${rdomain}" || { warn "boot_id bağı kurulamadı: ${rdomain}"; bad=1; }
+    done < <(list_all_domains)
+    return "$bad"
+}
+
 _apply_chroot_php_deps() {
-    local base="$1" php_ver="$2"
-    
+    local base="$1" php_ver="$2" rejected=0
+
     # 1. PHP-FPM ana kütüphaneleri
     local fpm_bin="/usr/sbin/php-fpm${php_ver}"
     if [[ -x "$fpm_bin" ]]; then
-        local lib dir loader
+        local lib loader
         while IFS= read -r lib; do
             [[ -z "$lib" ]] && continue
-            dir=$(dirname "$lib")
-            mkdir -p "${base}${dir}"
-            cp -u "$lib" "${base}${lib}" 2>/dev/null || true
+            _chroot_copy_in "$base" "$lib" || rejected=1
         done < <(ldd "$fpm_bin" 2>/dev/null | awk '{print $3}' | grep -v '^$')
 
         loader=$(ldd "$fpm_bin" 2>/dev/null | grep 'ld-linux' | awk '{print $1}')
         if [[ -n "$loader" && -f "$loader" ]]; then
-            mkdir -p "${base}$(dirname "$loader")"
-            cp -u "$loader" "${base}${loader}" 2>/dev/null || true
+            _chroot_copy_in "$base" "$loader" || rejected=1
         fi
     fi
 
@@ -248,24 +370,29 @@ _apply_chroot_php_deps() {
     local ext_dir
     ext_dir=$(php"${php_ver}" -i 2>/dev/null | grep "^extension_dir" | awk '{print $3}')
     if [[ -n "$ext_dir" && -d "$ext_dir" ]]; then
-        mkdir -p "${base}${ext_dir}"
+        _chroot_dir_ensure "$base" "$ext_dir" || rejected=1
         for ext in "${ext_dir}"/*.so; do
             [[ -f "$ext" ]] || continue
-            cp -u "$ext" "${base}${ext}" 2>/dev/null || true
+            _chroot_copy_in "$base" "$ext" || rejected=1
             while IFS= read -r lib; do
                 [[ -z "$lib" ]] && continue
-                local libdir
-                libdir=$(dirname "$lib")
-                mkdir -p "${base}${libdir}"
-                cp -u "$lib" "${base}${lib}" 2>/dev/null || true
+                _chroot_copy_in "$base" "$lib" || rejected=1
             done < <(ldd "$ext" 2>/dev/null | awk '{print $3}' | grep "^/")
         done
     fi
 
     # 3. NSS ve Resolv (DNS/Kullanıcı çözümleme)
-    mkdir -p "${base}/lib/x86_64-linux-gnu"
-    cp -u /lib/x86_64-linux-gnu/libnss_* "${base}/lib/x86_64-linux-gnu/" 2>/dev/null || true
-    cp -u /lib/x86_64-linux-gnu/libresolv* "${base}/lib/x86_64-linux-gnu/" 2>/dev/null || true
+    if _chroot_dir_ensure "$base" /lib/x86_64-linux-gnu \
+        && [[ -z "$(find "${base}/lib/x86_64-linux-gnu" -maxdepth 1 \( -type l -o \( -type f -links +1 \) \) -print 2>/dev/null | head -1)" ]]; then
+        local nss
+        for nss in /lib/x86_64-linux-gnu/libnss_* /lib/x86_64-linux-gnu/libresolv*; do
+            [[ -f "$nss" ]] || continue
+            _chroot_copy_in "$base" "$nss" || rejected=1
+        done
+    else
+        rejected=1
+    fi
+    return "$rejected"
 }
 
 # ─── AppArmor profilini parse edip enforce moda al (fail-closed) ───
@@ -656,7 +783,7 @@ _domain_ensure_credentials() {
 
     warn "'${domain}': '.credentials' eksik (muhtemelen eski bir srvctl sürümünde eklenmiş domain — TAMPER DEĞİL) — gözlemlenen durumdan yeniden üretiliyor"
     _domain_write_credentials "$domain" "$base" "$web_user" "$php_ver" \
-        "" "" "" "" "" ""
+        "" "" "" "" "" "" || return 1
     warn "'${domain}': '.credentials' yeniden üretildi (PHP=${php_ver}). DB_NAME/DB_USER/DB_PASS ve REDIS_* alanları BİLİNMİYOR, BOŞ bırakıldı — bu domain bir veritabanı/Redis kullanıyorsa parolaları ELLE belirleyip dosyaya yazmanız gerekir (aksi halde 'domain repair' bu adımları sessizce atlar); kullanmıyorsa (ör. statik site) boş kalması ZARARSIZDIR."
     log_action "domain repair/harden-fpm: '.credentials' yeniden üretildi (${domain}, php=${php_ver}, DB/Redis alanları boş)"
     return 0
@@ -716,6 +843,123 @@ _domain_fpm_purge_ghost_pools() {
             rm -f -- "$conf"
         fi
     done
+}
+
+# Kökün açtığı günlükler (nginx access/error, FPM master/access/slow) kiracı ağacının DIŞINDA durur.
+# ${SRVCTL_DOMAIN_LOG_ROOT} 751 root; <alan> dizini 750 root:<web_user>. Önceden var olan dizin kök-yalnız değilse
+# (başka sahip, grup/diğer yazılabilir, bağ, düz dosya) sahiplenilmez, REDDEDİLİR; yoksa oluşturulur.
+_domain_log_dir_ensure() {
+    local domain="$1" web_user="$2" d
+    validate_domain "$domain" || return 1
+    for d in "$SRVCTL_DOMAIN_LOG_ROOT" "${SRVCTL_DOMAIN_LOG_ROOT}/${domain}"; do
+        [[ -e "$d" || -L "$d" ]] || continue
+        _dir_root_only "$d" && continue
+        security_event "günlük dizini REDDEDİLDİ: '${d}' önceden var ve kök-yalnız değil (başka sahip, grup/diğer yazılabilir, sembolik bağ ya da dizin değil) — sahiplenilmedi"
+        return 1
+    done
+    secure_dir "$SRVCTL_DOMAIN_LOG_ROOT" 751 || return 1
+    secure_dir "${SRVCTL_DOMAIN_LOG_ROOT}/${domain}" 750 "root:${web_user}" || return 1
+    _dir_root_only "$SRVCTL_DOMAIN_LOG_ROOT" && _dir_root_only "${SRVCTL_DOMAIN_LOG_ROOT}/${domain}"
+}
+
+# logrotate dosyası şablondan üretilir (domain add ve repair aynı yolu kullanır).
+_domain_write_logrotate() {
+    local domain="$1" sname="$2" web_user="$3" php_ver="$4"
+    local target="${SRVCTL_LOGROTATE_DIR:-/etc/logrotate.d}/srvctl-${sname}"
+    _reject_symlink "$target" "logrotate" || return 1
+    render_template "${SRVCTL_TEMPLATES}/logrotate/domain.tpl" \
+        "DOMAIN=${domain}" \
+        "WEB_USER=${web_user}" \
+        "WEB_ROOT=${WEB_ROOT}" \
+        "PHP_VERSION=${php_ver}" \
+        "SAFE_NAME=${sname}" \
+        > "$target"
+}
+
+# Mevcut alanın vhost'unda access_log/error_log yollarını yeni kök günlük dizinine taşır; logrotate'i yeniden üretir.
+# Kiracı dizinindeki eski günlüklere dokunmaz (kök orada hiçbir şey açmaz/taşımaz). Başarısızlıkta vhost eski haline döner.
+_domain_repair_log_paths() {
+    local domain="$1" sname="$2" web_user="$3" php_ver="$4"
+    local vhost="${SITES_AVAILABLE:-/etc/nginx/sites-available}/${domain}.conf"
+    local vdir="${vhost%/*}" custom="${SRVCTL_NGINX_CUSTOM_DIR:-/etc/nginx/custom.d}/${sname}"
+    local old="${WEB_ROOT}/${domain}/logs/" new="${SRVCTL_DOMAIN_LOG_ROOT}/${domain}/"
+    local bak tmp line nl left="" changed=0 rc=0
+
+    if [[ -L "$vhost" ]]; then
+        security_event "domain repair günlük yolu REDDEDİLDİ (${domain}): vhost sembolik bağ: ${vhost}"
+        return 1
+    fi
+    if [[ ! -f "$vhost" ]]; then
+        warn "domain repair günlük yolu: vhost düz dosya değil/yok (${vhost})"
+        return 1
+    fi
+    if ! _dir_root_only "$vdir"; then
+        security_event "domain repair günlük yolu REDDEDİLDİ (${domain}): ${vdir} kök-yalnız dizin değil"
+        return 1
+    fi
+
+    bak="$(mktemp "${vdir}/.srvctl-vhost-bak.XXXXXX")" || return 1
+    if ! tmp="$(mktemp "${vdir}/.srvctl-vhost-new.XXXXXX")"; then
+        rm -f -- "$bak"
+        return 1
+    fi
+    if ! cp -p -- "$vhost" "$bak"; then
+        rm -f -- "$bak" "$tmp"
+        return 1
+    fi
+
+    {
+        while :; do
+            nl=$'\n'
+            if ! IFS= read -r line; then
+                [[ -n "$line" ]] || break
+                nl=""
+            fi
+            if [[ "$line" =~ ^[[:space:]]*(access_log|error_log)[[:space:]] && "$line" == *"$old"* ]]; then
+                line="${line%%"$old"*}${new}${line#*"$old"}"
+                changed=$((changed + 1))
+            fi
+            printf '%s%s' "$line" "$nl"
+        done
+    } < "$vhost" > "$tmp" || rc=1
+
+    if (( rc == 0 && changed > 0 )); then
+        if chmod "$(_stat_mode "$vhost")" "$tmp"; then
+            chown "$(_stat_owner "$vhost"):$(_stat_group "$vhost")" "$tmp" 2>/dev/null || true
+            mv -f -- "$tmp" "$vhost" || rc=1
+        else
+            rc=1
+        fi
+    fi
+    rm -f -- "$tmp"
+
+    # Kapalı kalan doğrulama: eski önek vhost'ta ya da custom.d'de kaldıysa (sabit metin) geri al.
+    if (( rc == 0 )); then
+        left="$(grep -lF -- "$old" "$vhost" 2>/dev/null; if [[ -d "$custom" ]]; then grep -rlF -- "$old" "$custom" 2>/dev/null; fi)" || true
+        if [[ -n "$left" ]]; then
+            security_event "domain repair günlük yolu REDDEDİLDİ (${domain}): eski kiracı günlük yolu şu dosyalarda kaldı, vhost geri alındı: ${left//$'\n'/ }"
+            rc=1
+        fi
+    fi
+
+    if (( rc == 0 && changed > 0 )); then
+        if nginx -t >/dev/null 2>&1; then
+            systemctl reload nginx >/dev/null 2>&1 || { warn "nginx reload başarısız (${domain}) — vhost geri alındı"; rc=1; }
+        else
+            warn "nginx -t başarısız (${domain}) — vhost geri alındı"
+            rc=1
+        fi
+    fi
+
+    if (( rc != 0 )); then
+        mv -f -- "$bak" "$vhost" || warn "vhost yedeği geri konamadı: ${bak}"
+    else
+        rm -f -- "$bak"
+        (( changed == 0 )) || success "Kök günlükleri kiracı ağacı dışına taşındı: ${new}"
+    fi
+
+    _domain_write_logrotate "$domain" "$sname" "$web_user" "$php_ver" || rc=1
+    return "$rc"
 }
 
 _domain_repair() {
@@ -840,6 +1084,12 @@ _domain_repair() {
         _domain_repair_ghost_report "$target"
         error "'${target}' bir srvctl domain'i gibi görünmüyor (web kullanıcısı yok) — onarım İPTAL EDİLDİ, yukarıya bakın."
     fi
+    # Harden edilmemiş alanda kök, kiracının yazabildiği dizinde bağ izler ve FPM'i yeniden
+    # başlatıp siteyi düşürebilir: onarım hiçbir şeye dokunmadan reddedilir.
+    if ! _dir_root_only "${WEB_ROOT}/${target}"; then
+        security_event "domain repair REDDEDİLDİ (${target}): alan dizini kök sahipli/grup-diğer yazılamaz değil"
+        error "Onarım reddedildi: '${target}' alan dizini kök-yalnız değil (harden edilmemiş) — önce 'srvctl security harden-fs ${target} --apply'"
+    fi
     # KUSUR 3 (designwestgate.art): ghost DEĞİLSE ama '.credentials' hiç
     # yoksa, aşağıdaki 'read_credentials' hardened bir domainde fail-closed
     # 'tamper' reddi verip repair'in KENDİSİNİ bloke ederdi — bkz.
@@ -864,6 +1114,10 @@ _domain_repair() {
     local db_user="usr_${sname}"
     local redis_user="redis_${sname}"
     local redis_prefix="${REDIS_PREFIX:-${sname}:}"
+    if ! [[ "$redis_prefix" =~ ^[a-z0-9_]+:$ ]]; then
+        warn "REDIS_PREFIX beklenmeyen karakter içeriyor (${target}) — tamper şüphesi, '${sname}:' kullanılıyor"
+        redis_prefix="${sname}:"
+    fi
     # ─── K3 DÜZELTMESİ (denetim DALGA 4 — KRİTİK) ───
     # db_pass/redis_pass kimlik/grant KAPSAMINI belirlemez ama artık DOĞRUDAN
     # SQL heredoc'una ve tek satırlık Redis ACL metnine GÖMÜLÜYOR — ikisi de
@@ -890,6 +1144,11 @@ _domain_repair() {
         warn "REDIS_PASS beklenmeyen karakter içeriyor (${target}) — tamper şüphesi, yeni parola üretiliyor"
         redis_pass=$(generate_password 24)
     fi
+    local redis_ws_pass="${REDIS_WS_PASS:-}"
+    if [[ -n "$redis_ws_pass" ]] && ! [[ "$redis_ws_pass" =~ ^[A-Za-z0-9]+$ ]]; then
+        warn "REDIS_WS_PASS beklenmeyen karakter içeriyor (${target}) — tamper şüphesi, yeni parola üretiliyor"
+        redis_ws_pass=""
+    fi
 
     header "Domain Onarılıyor: ${target}"
 
@@ -904,6 +1163,16 @@ _domain_repair() {
     # aşağıdaki adımlar boyunca gerçek durumu izler; fonksiyon sonunda mesaj
     # VE dönüş değeri buna göre seçilir (bkz. fonksiyon sonu).
     local repair_failed=false
+
+    # ─── Kökün açtığı günlükler kiracı ağacının dışında. Dizin kurulamazsa FPM'e dokunulmadan çıkılır. ───
+    if ! _domain_log_dir_ensure "$target" "$web_user"; then
+        security_event "domain repair REDDEDİLDİ (${target}): ${SRVCTL_DOMAIN_LOG_ROOT}/${target} kök-yalnız kurulamadı (sembolik bağ, düz dosya ya da sahiplik) — hiçbir şey değiştirilmedi"
+        return 1
+    fi
+    if ! _domain_repair_log_paths "$target" "$sname" "$web_user" "$php_ver"; then
+        repair_failed=true
+        warn "Kök günlük yolları taşınamadı (${target}) — vhost eski haliyle kaldı; ayrıntı yukarıda"
+    fi
 
     # ─── public_html / current onarımı (KARAR REVİZYONU — artık BURADA
     # ONARILIYOR, bkz. _domain_repair_fix_docroot başlık yorumu) ───
@@ -922,9 +1191,27 @@ _domain_repair() {
     fi
 
     step "1/4" "Chroot kütüphaneleri güncelleniyor (PHP ${php_ver})..."
-    _apply_chroot_php_deps "${base}" "${php_ver}"
-    
+    if ! _apply_chroot_php_deps "${base}" "${php_ver}"; then
+        repair_failed=true
+        warn "Chroot kütüphane kopyası REDDEDİLDİ (${target}) — 'srvctl security harden-fs ${target} --apply' sonrası tekrar deneyin"
+    fi
+    if ! _chroot_bootid_ensure "${base}"; then
+        repair_failed=true
+        warn "boot_id salt okur bağı kurulamadı (${target}) — 'srvctl security harden-fs ${target} --apply' sonrası tekrar deneyin"
+    fi
+
     step "2/4" "PHP-FPM Pool ve AppArmor yapılandırmaları yenileniyor..."
+    # AppArmor FPM'DEN ÖNCE: FPM ana süreci /var/log/srvctl/<alan>/ günlüklerini yeni profilin kuralıyla açar
+    # (eski profil altında başlayan birim günlüğü açamaz ve devre dışı kalır).
+    # Profil yüklenemediyse FPM adımı ATLANIR: yeniden başlayan FPM yeni günlük yollarını eski profille açamayıp ölürdü.
+    local aa_ok=true
+    if _domain_render_apparmor_profiles "$target" "$php_ver"; then
+        success "AppArmor profilleri enforce modda: srvctl-${sname}, srvctl-${sname}-cli"
+    else
+        aa_ok=false
+        repair_failed=true
+        warn "AppArmor profil(ler)i enforce modda DEĞİL — FPM adımı ATLANDI, FPM eski hâliyle çalışmaya devam ediyor (${target}); 'aa-status' ile kontrol edip 'srvctl domain repair ${target}' ile tekrar deneyin"
+    fi
     # ─── İZOLASYON-FARKINDA POOL HEDEFİ (BLOKE EDİCİ düzeltme — gerçek Ubuntu
     #     22.04 VM'de kanıtlandı) ───
     # ESKİDEN bu adım KOŞULSUZ paylaşılan pool.d/'ye yazıyordu. Domain
@@ -954,7 +1241,9 @@ _domain_repair() {
     # sağlar (bir sonraki 'domain add' bu temizliğe muhtaç kalmadan önce).
     _domain_fpm_purge_ghost_pools "$php_ver"
 
-    if $using_isolated_fpm; then
+    if ! $aa_ok; then
+        info "FPM adımı atlandı (AppArmor profili yüklenemedi) — pool/unit yeniden üretilmedi, FPM durdurulmadı"
+    elif $using_isolated_fpm; then
         info "Domain izole FPM unit kullanıyor (srvctl-fpm-${sname}.service) — pool tanımı paylaşılan pool.d/'ye DEĞİL izole hedefe yazılacak"
         # Unit'i ÖNCE durdur ki render+activate ESKİ config'le çalışır kalmasın
         # (zaten aktif bir unit'te 'enable --now' no-op'tur, yeni config'i
@@ -1029,36 +1318,6 @@ _domain_repair() {
             > "$shared_pool"
     fi
 
-    render_template "${SRVCTL_TEMPLATES}/apparmor/profile.tpl" \
-        "SAFE_NAME=${sname}" \
-        "DOMAIN=${target}" \
-        "WEB_USER=${web_user}" \
-        "WEB_ROOT=${WEB_ROOT}" \
-        "PHP_VERSION=${php_ver}" \
-        > "/etc/apparmor.d/srvctl-${sname}"
-    if _domain_load_apparmor_profile "/etc/apparmor.d/srvctl-${sname}" "srvctl-${sname}"; then
-        success "AppArmor (FPM) profili enforce modda: srvctl-${sname}"
-    else
-        warn "AppArmor (FPM) profili enforce modda DEĞİL — 'aa-status' ile kontrol edin"
-    fi
-
-    # CLI/worker profili (dar; sys_chroot/setuid capability'leri YOK — bkz.
-    # profile-cli.tpl başlık yorumu). Worker/scheduler unit'leri bu profile
-    # referans veriyor (AppArmorProfile=srvctl-<sname>-cli); yüklenmemişse
-    # systemd 'domain worker/scheduler start' komutunu reddeder.
-    render_template "${SRVCTL_TEMPLATES}/apparmor/profile-cli.tpl" \
-        "SAFE_NAME=${sname}" \
-        "DOMAIN=${target}" \
-        "WEB_USER=${web_user}" \
-        "WEB_ROOT=${WEB_ROOT}" \
-        "PHP_VERSION=${php_ver}" \
-        > "/etc/apparmor.d/srvctl-${sname}-cli"
-    if _domain_load_apparmor_profile "/etc/apparmor.d/srvctl-${sname}-cli" "srvctl-${sname}-cli"; then
-        success "AppArmor (CLI/worker) profili enforce modda: srvctl-${sname}-cli"
-    else
-        warn "AppArmor (CLI/worker) profili enforce modda DEĞİL — worker/scheduler başlamayabilir"
-    fi
-
     step "3/4" "Veritabanı yetkileri, parola senkronu ve Redis ACL yenileniyor..."
     if [[ -n "$db_name" && -n "$db_user" && -n "$db_pass" ]]; then
         # CREATE USER IF NOT EXISTS mevcut kullanıcıda no-op'tur — parola ESKİ
@@ -1095,7 +1354,16 @@ SQL
     # gibi ele alınır (sürüm hâlâ izin veriyorsa AÇIK kalır, SESSİZCE
     # KAPANMAZ); önceden 'disabled'/'unknown'/meta hiç yoksa istek YOK
     # sayılır (sürüm sonradan izin verse bile SESSİZCE AÇILMAZ).
-    if [[ -n "$redis_user" && -n "$redis_pass" ]]; then
+    # Dinleyici güveni ve users.acl kopyası ACL bölümünün başında BİR KEZ alınır; güvenilmezse
+    # dosyaya hiç dokunulmaz (kiracı portu bağlayıp diskteki ACL'i zayıf yazdıramaz).
+    local acl_skip=false acl_snap=""
+    trap '[[ -z "${acl_snap:-}" ]] || rm -f -- "$acl_snap"' EXIT
+    if ! _redis_acl_gate || ! acl_snap=$(_redis_acl_snapshot); then
+        acl_skip=true
+        repair_failed=true
+        warn "GÜVENLİK: Redis ACL adımı ATLANDI (${target}) — dinleyici doğrulanamadı ya da users.acl kopyası alınamadı; /etc/redis/users.acl'e DOKUNULMADI. Redis'i doğrulayıp 'srvctl domain repair ${target}' ile tekrar deneyin."
+    fi
+    if [[ -n "$redis_user" && -n "$redis_pass" ]] && ! $acl_skip; then
         local prev_scripting_status
         prev_scripting_status=$(_domain_read_redis_scripting_status "$target")
         local redis_queue_prev_requested=false
@@ -1111,9 +1379,14 @@ SQL
         read -r scripting_flag scripting_status redis_queue_reason <<< \
             "$(_domain_redis_queue_gate "$base_scripting_flag" "$base_scripting_status" "$redis_queue_prev_requested")"
 
-        local acl_line
-        acl_line=$(_domain_build_redis_acl_line "$redis_user" "$redis_pass" "$sname" "$scripting_flag" "$channel_status")
+        local acl_line pubsub_status
+        pubsub_status=$(_domain_redis_pubsub_status "$redis_major" "$channel_status")
+        acl_line=$(_domain_build_redis_acl_line "$redis_user" "$redis_pass" "$sname" "$scripting_flag" "$channel_status" "$pubsub_status")
         echo "$acl_line" >> /etc/redis/users.acl
+        redis_ws_pass=$(_domain_redis_ws_prepare "$target" "$(_domain_read_framework "$target")" "$channel_status" "$redis_ws_pass") || {
+            repair_failed=true
+            redis_ws_pass=""
+        }
 
         local redis_admin_pass
         redis_admin_pass=$(grep "^REDIS_ADMIN_PASS=" "${SRVCTL_CONF}" 2>/dev/null | cut -d= -f2)
@@ -1149,7 +1422,7 @@ SQL
             # domainin izolasyon eksikliğini TÜM domainlerin Redis'e hiç
             # erişememesine (Redis'in tamamen çökmesine) çevirebilirdi — bu
             # daha büyük bir hasardır. Bunun yerine operatör AÇIKÇA uyarılır.
-            if ! _redis_acl_load "$redis_admin_pass"; then
+            if ! _redis_acl_load_or_restore "$redis_admin_pass" "$acl_snap"; then
                 repair_failed=true
                 warn "GÜVENLİK: Redis ACL bu domain için CANLI kural kümesine UYGULANMADI (${target}) — anahtar alanı VE kanal izolasyonu kontrolleri YÜRÜRLÜKTE DEĞİL, komşu domainler bu domainin Redis verilerine/pub-sub kanallarına erişebilir. Redis'in kendi hata metni yukarıda. 'systemctl restart redis-server' BİLEREK DENENMEDİ (ACL dosyası bozuksa restart TÜM domainlerin Redis'ini çökertebilir) — önce /etc/redis/users.acl'i elle inceleyip düzeltin, sonra 'srvctl domain repair ${target}' ile tekrar deneyin."
             fi
@@ -1157,7 +1430,7 @@ SQL
             systemctl restart redis-server
         fi
 
-        write_meta "$target" "REDIS_SCRIPTING" "$scripting_status"
+        write_meta "$target" "REDIS_SCRIPTING" "$scripting_status" || repair_failed=true
         if [[ "$scripting_status" != "enabled" ]]; then
             if [[ "$prev_scripting_status" == "enabled" ]]; then
                 # DÜŞÜŞ: domain daha önce AÇIKTI, artık Redis ${redis_major}
@@ -1169,7 +1442,7 @@ SQL
             fi
         fi
 
-        write_meta "$target" "REDIS_CHANNEL_ISOLATION" "$channel_status"
+        write_meta "$target" "REDIS_CHANNEL_ISOLATION" "$channel_status" || repair_failed=true
         case "$channel_status" in
             unsupported)
                 warn "Redis ${redis_major}.${redis_minor} tespit edildi (6.2 altı) — pub/sub KANAL izolasyonu ACL ile YAPILAMIYOR: bu domain diğer domainlerin kanallarını görebilir/yayın yapabilir. İzolasyon için Redis'i 6.2+'a yükseltin ya da domain başına ayrı Redis instance'ı kullanın."
@@ -1180,6 +1453,9 @@ SQL
         esac
     fi
 
+    [[ -z "$acl_snap" ]] || rm -f -- "$acl_snap"
+    trap - EXIT
+
     # ─── .credentials'ı KANONİK hale getir (K3 kapanışı) ───
     # Kimlikler safe_name'den, sırlar yukarıdaki beyaz liste/regen adımından
     # sonraki GEÇERLİ değerlerden yazılır — 'repair', .credentials'ı kendi
@@ -1188,7 +1464,12 @@ SQL
     # edilip düzeltilir.
     _domain_write_credentials "$target" "$base" "$web_user" "$php_ver" \
         "$db_name" "$db_user" "$db_pass" \
-        "$redis_user" "$redis_pass" "$redis_prefix"
+        "$redis_user" "$redis_pass" "$redis_prefix" "$redis_ws_pass" || repair_failed=true
+    if [[ -n "$redis_ws_pass" ]] \
+        && ! _domain_redis_ws_write_file "$target" "$web_user" "redisws_${sname}" "$redis_ws_pass"; then
+        repair_failed=true
+        warn "Pano WebSocket parola dosyası YAZILAMADI (${target}) — shared/.redis-ws yok/eski olabilir"
+    fi
 
     step "4/4" "PHP-FPM yeniden başlatılıyor..."
     # ─── 100 domain ölçeğinde önemli fark ───
@@ -1199,7 +1480,9 @@ SQL
     # servisi anlamsızca yeniden başlatmaya çalışıyordu). İzole domain kendi
     # unit'inde adım 2/4'te zaten yenilendi; paylaşılan master'a burada
     # DOKUNULMAZ.
-    if $using_isolated_fpm; then
+    if ! $aa_ok; then
+        info "FPM yeniden başlatılmadı (AppArmor profili yüklenemedi) — FPM eski hâliyle çalışıyor"
+    elif $using_isolated_fpm; then
         info "İzole FPM unit zaten yenilendi (adım 2/4) — paylaşılan php${php_ver}-fpm'e dokunulmadı (bu domain onu kullanmıyor)"
     else
         # GÜVENLİK DENETİMİ EKİ: 'restart ... || true' izole daldaki AYNI
@@ -1403,25 +1686,116 @@ _domain_fs_plan() {
     done
 }
 
+# Alan dizininin doğrudan altındaki SABİT adlar (TEK kaynak): _domain_apply_fs_ownership döngüleri, _fs_record_before
+# kaydı ve _fs_revert_gate doğrulaması bunları kullanır. Kiracının koyduğu başka ad kayda/geri almaya hiç girmez.
+_DOMAIN_FS_WEB_NAMES=(public_html private logs tmp sessions releases shared)
+_DOMAIN_FS_SYS_NAMES=(dev etc lib lib64 usr proc)
+_DOMAIN_FS_CTL_NAMES=(.credentials .srvctl-meta .deploy-repo)
+_DOMAIN_FS_TOP_NAMES=("${_DOMAIN_FS_SYS_NAMES[@]}" "${_DOMAIN_FS_WEB_NAMES[@]}" "${_DOMAIN_FS_CTL_NAMES[@]}")
+
+# 'public_html' bağı yalnız deploy düzeninde meşrudur: göreli 'releases/<id>' ya da 'releases/<id>/public'.
+_domain_deploy_link_ok() {
+    local t
+    t="$(readlink -- "$1"; printf x)" || return 1
+    t="${t%x}"; t="${t%$'\n'}"
+    [[ "$t" == releases/* ]] || return 1
+    t="${t#releases/}"; t="${t%/public}"
+    [[ "$t" != */* && "$t" != *..* && "$t" =~ $_DEPLOY_RELEASE_ID_RE ]]
+}
+
 # Mevcut sahiplik/izinleri kaydet (revert güvenlik ağı). Satır: "<path> <owner> <mode>".
+# Yalnız alan dizini ve sabit adlar kaydedilir (glob YOK: dosya adındaki satır sonu kayda sahte satır sokamaz).
 _fs_record_before() {
-    local base="$1" out="$2" p
+    local base="$1" out="$2" n p
     : > "$out"
     printf '%s %s %s\n' "$base" "$(_stat_owner "$base")" "$(_stat_mode "$base")" >> "$out"
-    for p in "$base"/* "$base"/.credentials "$base"/.srvctl-meta "$base"/.deploy-repo; do
+    for n in "${_DOMAIN_FS_TOP_NAMES[@]}"; do
+        p="${base}/${n}"
         [[ -e "$p" ]] || continue
         printf '%s %s %s\n' "$p" "$(_stat_owner "$p")" "$(_stat_mode "$p")" >> "$out"
     done
 }
 
-# Kayıttan geri yükle (chown/chmod — gerçek etki [HOST]).
-_fs_revert() {
-    local rec="$1" path owner mode
-    while read -r path owner mode; do
-        [[ -e "$path" ]] || continue
-        chown "${owner}:${owner}" "$path" 2>/dev/null || true
+# Tek kayıt satırını geri yükler. 'chown -h' bağı izlemez; mod kayıtlı sahip web kullanıcısı ise web kullanıcısı kimliğiyle verilir
+# (yarışla başka dosyaya yönlenirse çekirdek, web kullanıcısına ait olmayan dosyada chmod'u reddeder).
+_fs_revert_row() {
+    local path="$1" owner="$2" mode="$3"
+    [[ -e "$path" ]] || return 0
+    if [[ -L "$path" ]]; then
+        security_event "harden-fs --revert: '${path}' sembolik bağ — ATLANDI (bağ izlenmez)"
+        return 0
+    fi
+    chown -h "${owner}:${owner}" "$path" 2>/dev/null || true
+    if [[ "$owner" == "root" ]]; then
         chmod "$mode" "$path" 2>/dev/null || true
+        return 0
+    fi
+    command -v runuser >/dev/null 2>&1 || { warn "runuser yok — '${path}' modu geri yüklenemedi"; return 1; }
+    runuser -u "$owner" -- chmod "$mode" "$path" 2>/dev/null || true
+}
+
+# Revert kapısı — hiçbir chown/chmod çalışmadan, kayıt silinmeden RED (kayıt korunur):
+#  1) istenen alan (2. argüman) verilmezse RED; kaydın TÜM satırları doğrulanır; tek geçersiz satır revert'i
+#     bütünüyle reddeder: ilk satır alan dizini ("${WEB_ROOT}/<alan>"), sonrakiler alan dizini ya da
+#     "<alan>/<sabit ad>"; sahip root ya da bu alanın web
+#     kullanıcısı; mod 3 sekizlik hane (setuid/setgid/sticky YOK); satırda fazladan alan yok. Eski (glob'la
+#     yazılmış) kayıtlar da aynı doğrulamadan geçer.
+#  2) alan dizini HER DURUMDA kök-yalnız olmalı: kök, kiracı yazılabilir dizinde bağ izleyen chown/chmod yapamaz.
+_fs_revert_gate() {
+    local rec="$1" want="${2:-}" base="" rec_dom web_user path owner mode extra n known line=0
+    read -r base _ < "$rec" || [[ -n "$base" ]] || {
+        security_event "harden-fs --revert REDDEDİLDİ: geri alma kaydı boş/okunamadı (${rec}); kayıt korundu"
+        return 1
+    }
+    rec_dom="${base#"${WEB_ROOT}"/}"
+    if [[ -z "$want" ]]; then
+        security_event "harden-fs --revert REDDEDİLDİ: alan verilmedi (geri alınacak alan açıkça belirtilmeli); kayıt korundu (${rec})"
+        return 1
+    fi
+    if [[ -z "$rec_dom" || "$rec_dom" == */* || "$base" != "${WEB_ROOT}/${rec_dom}" ]] \
+        || ! validate_domain "$rec_dom" || [[ "$rec_dom" != "$want" ]]; then
+        security_event "harden-fs --revert REDDEDİLDİ: kaydın ilk satırı istenen alanın dizini değil; kayıt korundu (${rec})"
+        return 1
+    fi
+    web_user="web_$(safe_name "$rec_dom")"
+    while IFS=' ' read -r path owner mode extra || [[ -n "$path" ]]; do
+        line=$((line + 1))
+        known=false
+        [[ "$path" == "$base" ]] && known=true
+        if (( line > 1 )) && ! $known; then
+            for n in "${_DOMAIN_FS_TOP_NAMES[@]}"; do
+                [[ "$path" == "${base}/${n}" ]] && { known=true; break; }
+            done
+        fi
+        [[ "$owner" == root || "$owner" == "$web_user" ]] || known=false
+        [[ "$mode" =~ ^0?[0-7]{3}$ && -z "$extra" ]] || known=false
+        $known || {
+            security_event "harden-fs --revert REDDEDİLDİ: kayıt satır ${line} geçersiz (yol/sahip/mod doğrulanamadı: $(printf '%q' "$path")); hiçbir değişiklik yapılmadı, kayıt korundu (${rec})"
+            return 1
+        }
     done < "$rec"
+    _dir_root_only "$base" && return 0
+    security_event "harden-fs --revert REDDEDİLDİ: '${base}' kök-yalnız değil — önce 'srvctl security harden-fs ${rec_dom} --apply', sonra --revert; kayıt korundu"
+    return 1
+}
+
+# Kayıttan geri yükle (chown/chmod — gerçek etki [HOST]). İlk kayıt alan dizininin kendisidir (_fs_record_before):
+# EN SON uygulanır — alan kökü kiracıya geçmeden önce girdiler kök sahipli dizinde işlenir, kiracı bağ takas edemez.
+# Kökü kiracıya vermeden önce chroot boot_id bağı çözülür (kiracı bağ zincirinin ata dizinini yeniden adlandıramasın).
+_fs_revert() {
+    local rec="$1" path owner mode base="" base_owner="" base_mode="" bad=0
+    _fs_revert_gate "$rec" "${2:-}" || return 1
+    while read -r path owner mode; do
+        if [[ -z "$base" ]]; then
+            base="$path"; base_owner="$owner"; base_mode="$mode"
+            _chroot_bootid_umount "$base" \
+                || { security_event "harden-fs --revert REDDEDİLDİ: '${base}' boot_id bağı çözülemedi"; return 1; }
+            continue
+        fi
+        _fs_revert_row "$path" "$owner" "$mode" || bad=1
+    done < "$rec"
+    [[ -z "$base" ]] || _fs_revert_row "$base" "$base_owner" "$base_mode" || bad=1
+    return "$bad"
 }
 
 # HEDEF sahiplik modelini UYGULAR (root gerekir). Strateji: önce tüm ağaç web_user,
@@ -1462,27 +1836,106 @@ _fs_revert() {
 # BİLİNÇLİ bir tasarım kararıdır, unutulmuş bir TODO değil.
 _domain_apply_fs_ownership() {
     local base="$1" web_user="$2"
-    # 1. Tüm ağaç web_user
-    chown -R "${web_user}:${web_user}" "$base"
-    # 2. base dizininin KENDİSİ root (yalnız bu inode — çocuklar web kalır)
+    # 0. base gerçek dizin olmalı (kiracı bağı üzerinden hiçbir şey yapılmaz)
+    if [[ -L "$base" || ! -d "$base" ]]; then
+        security_event "harden-fs REDDEDİLDİ: '${base}' gerçek dizin değil"
+        return 1
+    fi
+    # Hepsi değişiklikten ÖNCE doğrulanır (alan dizini kök-yalnız olunca adım 2'den sonra bir kez daha).
+    _domain_fs_web_links_ok "$base" || return 1
+    local wleaf
+    # boot_id bağı varsa 'chown -R' salt okur dosyaya çarpmasın diye çözülür, iş sonunda yeniden kurulur
+    local had_bootid=false
+    [[ "$(_chroot_bootid_state "${base}${_CHROOT_BOOTID_REL}")" == none ]] || had_bootid=true
+    _chroot_bootid_umount "$base" || return 1
+    # 1. YALNIZ web_user yaprakları web_user'a verilir (chown -R bağları izlemez). chroot sistem dizinleri
+    #    (proc dahil) ve kontrol dosyaları hiç web_user'a geçmez: kiracı onları yeniden adlandıramaz/değiştiremez.
+    #    Yaprak sembolik bağsa (yukarıda doğrulanan deploy bağı) bağın KENDİSİ 'chown -h' ile verilir;
+    #    bağ izlenmez, bağ yolu üzerinden 'chown -R' ASLA çalışmaz.
+    for wleaf in "${_DOMAIN_FS_WEB_NAMES[@]}"; do
+        if [[ -L "${base}/${wleaf}" ]]; then
+            chown -h "${web_user}:${web_user}" "${base}/${wleaf}" || return 1
+            continue
+        fi
+        [[ -d "${base}/${wleaf}" ]] || continue
+        chown -R "${web_user}:${web_user}" "${base}/${wleaf}"
+    done
+    # 2. base dizininin KENDİSİ root (yalnız bu inode — çocuklar web kalır).
+    #    Bundan sonra base'in doğrudan girdilerini kiracı değiştiremez.
     chown root:root "$base"; chmod 751 "$base"
-    # 3. chroot sistem dizinleri root (recursive)
+    # Adım 0 ile 2 arasında kiracı yaprağı bağa çevirmiş olabilir: alan dizini artık kök-yalnız, doğrulama son kez.
+    _domain_fs_web_links_ok "$base" || return 1
+    # 3. chroot sistem dizinleri root (recursive); kiracının bıraktığı grup/diğer
+    #    yazma biti ve ACL girdileri temizlenir (sonradan kopya yazılabilir kalmasın)
     local sysd
-    for sysd in dev etc lib lib64 usr; do
-        [[ -d "${base}/${sysd}" ]] && { chown -R root:root "${base}/${sysd}"; chmod 755 "${base}/${sysd}"; }
+    for sysd in "${_DOMAIN_FS_SYS_NAMES[@]}"; do
+        if [[ -L "${base}/${sysd}" ]]; then
+            security_event "harden-fs REDDEDİLDİ: '${base}/${sysd}' sembolik bağ"
+            return 1
+        fi
+        [[ -d "${base}/${sysd}" ]] || continue
+        chown -R root:root "${base}/${sysd}"
+        chmod 755 "${base}/${sysd}"
+        [[ "$sysd" != "dev" ]] || continue
+        chmod -R go-w "${base}/${sysd}"
+        ! command -v setfacl >/dev/null 2>&1 || setfacl -R -P -b "${base}/${sysd}" 2>/dev/null || true
     done
     # 4. kontrol dosyaları root
     local cf
-    for cf in .credentials .srvctl-meta .deploy-repo; do
-        [[ -e "${base}/${cf}" ]] && chown root:root "${base}/${cf}"
+    for cf in "${_DOMAIN_FS_CTL_NAMES[@]}"; do
+        if [[ -L "${base}/${cf}" ]]; then
+            security_event "harden-fs REDDEDİLDİ: '${base}/${cf}' sembolik bağ"
+            return 1
+        fi
+        [[ -e "${base}/${cf}" ]] && chown -h root:root "${base}/${cf}"
     done
     [[ -e "${base}/.credentials" ]] && chmod 600 "${base}/.credentials"
     [[ -e "${base}/.srvctl-meta" ]] && chmod 644 "${base}/.srvctl-meta"
     [[ -e "${base}/.deploy-repo" ]] && chmod 600 "${base}/.deploy-repo"
     # 5. leaf izinleri (sahiplik zaten web_user)
-    chmod 750 "${base}/public_html" "${base}/private" "${base}/logs" 2>/dev/null || true
-    chmod 770 "${base}/tmp" "${base}/sessions" 2>/dev/null || true
-    chmod -R 770 "${base}/private/writable" 2>/dev/null || true
+    local leaf
+    for leaf in public_html private logs; do _domain_fs_row_apply "$base" "${base}/${leaf}" "$web_user" 750; done
+    for leaf in tmp sessions; do _domain_fs_row_apply "$base" "${base}/${leaf}" "$web_user" 770; done
+    _domain_fs_row_apply "$base" "${base}/private/writable" "$web_user" 770 -R
+    ! $had_bootid || _chroot_bootid_ensure "$base" \
+        || warn "boot_id salt okur bağı yeniden kurulamadı (${base}) — 'srvctl domain repair' ile kurun"
+    return 0
+}
+
+# Web kullanıcısına ait bağlı yaprak YALNIZ 'public_html -> releases/<id>[/public]' (deploy düzeni) olabilir; başka her bağ
+# (başka yaprak, mutlak yol, '..', başka hedef) kiracının koyduğu yönlendirmedir: deploy kökü o bağı izlerdi.
+_domain_fs_web_links_ok() {
+    local base="$1" wleaf
+    for wleaf in "${_DOMAIN_FS_WEB_NAMES[@]}"; do
+        [[ -L "${base}/${wleaf}" ]] || continue
+        if [[ "$wleaf" != public_html ]] || ! _domain_deploy_link_ok "${base}/${wleaf}"; then
+            security_event "harden-fs REDDEDİLDİ: '${base}/${wleaf}' sembolik bağ (yalnız 'public_html -> releases/<id>[/public]' kabul edilir) — sertleştirme tamamlanmadı"
+            return 1
+        fi
+    done
+}
+
+# Plan satırını sembolik bağ izlemeden uygular. Yolda bağ varsa ATLAR (güvenlik olayı).
+# Kök sahipli satırlar base'in doğrudan girdisidir (base root:root 751 → kiracı değiştiremez),
+# 'chown -h' bağı izlemez. Web sahipli satırlarda sahiplik zaten 'chown -R' ile verildi; mod
+# web kullanıcısı kimliğiyle değiştirilir — yarışla başka bir dosyaya yönlenirse çekirdek reddeder.
+# 5. argüman: chmod -R için '-R'.
+_domain_fs_row_apply() {
+    local base="$1" path="$2" owner="$3" mode="$4" rec="${5:-}"
+    [[ -e "$path" || -L "$path" ]] || return 0
+    if _domain_fs_path_has_symlink "$base" "$path"; then
+        security_event "harden-fs: '${path}' yolunda sembolik bağ var — satır ATLANDI (bağ izlenmez)"
+        return 0
+    fi
+    if [[ "$owner" == "root" ]]; then
+        chown -h root:root "$path" 2>/dev/null || true
+        chmod "$mode" "$path" 2>/dev/null || true
+        return 0
+    fi
+    command -v runuser >/dev/null 2>&1 || { warn "runuser yok — '${path}' modu uygulanamadı"; return 1; }
+    runuser -u "$owner" -- chmod ${rec:+"$rec"} "$mode" "$path" 2>/dev/null \
+        || warn "harden-fs: '${path}' modu ${mode} uygulanamadı"
+    return 0
 }
 
 # Domain'in framework beyanını (.srvctl-meta) BEYAZ LİSTEDEN geçirerek oku.
@@ -2193,7 +2646,7 @@ _domain_render_fpm_unit() {
     local pool_out
     pool_out=$( {
         render_template "${SRVCTL_TEMPLATES}/php-fpm/fpm-global.conf.tpl" \
-            "DOMAIN=${domain}" "SAFE_NAME=${sname}" "WEB_ROOT=${WEB_ROOT}"
+            "DOMAIN=${domain}" "SAFE_NAME=${sname}"
         render_template "${SRVCTL_TEMPLATES}/php-fpm/pool.conf.tpl" \
             "DOMAIN=${domain}" "SAFE_NAME=${sname}" "WEB_ROOT=${WEB_ROOT}" \
             "PHP_VERSION=${php_version}" "WEB_USER=${web_user}" \
@@ -2394,21 +2847,34 @@ _domain_add_validate_gate() {
     validate_domain "$1"
 }
 
+# '.credentials' şablonundaki (aşağıdaki _domain_write_credentials) gizli (*_PASS) anahtarlar: klon bu değerleri
+# hedefte temizler/arar. Şablona yeni *_PASS anahtarı eklenirse buraya da eklenir (test kilitler).
+_DOMAIN_CRED_SECRET_KEYS=(DB_PASS REDIS_PASS REDIS_WS_PASS)
+
 # Per-domain .credentials dosyasını güvenli yaz (umask 077 + 0600 root:root).
 # Saf yardımcı: mysql/redis/nginx gerektirmez — macOS'ta unit-test edilebilir.
-# Argümanlar: domain base web_user php_ver db_name db_user db_pass redis_user redis_pass redis_prefix
+# Argümanlar: domain base web_user php_ver db_name db_user db_pass redis_user redis_pass redis_prefix [redis_ws_pass]
 _domain_write_credentials() {
     local domain="$1" base="$2" web_user="$3" php_version="$4"
     local db_name="$5" db_user="$6" db_pass="$7"
     local redis_user="$8" redis_pass="$9" redis_prefix="${10}"
+    local redis_ws_pass="${11:-}"
     local creds_file="${base}/.credentials"
 
+    # Kök, kiracının yazabildiği dizinde dosya oluşturmaz/yeniden adlandırmaz (bağ/yarış): alan dizini kök-yalnız olmalı.
+    if ! _dir_root_only "$base"; then
+        security_event "'.credentials' YAZILMADI (${domain}): alan dizini kök sahipli/grup-diğer yazılamaz değil — önce 'srvctl security harden-fs ${domain} --apply'"
+        return 1
+    fi
+
     # Foundation primitive: dosyayı 0600 root:root ile önceden oluştur
-    secure_file "$creds_file" 600
-    # İçeriği umask 077 bağlamında yaz (dosya zaten 0600, içerik güvenli)
+    secure_file "$creds_file" 600 || return 1
+    # İçerik umask 077 altında geçici dosyaya yazılıp yeniden adlandırılır: hedef sembolik bağsa
+    # bağın kendisi değişir, bağın gösterdiği dosya yazılmaz.
     (
         umask 077
-        cat > "$creds_file" << CREDS
+        tmp=$(mktemp "${creds_file}.XXXXXX") || exit 1
+        cat > "$tmp" << CREDS
 # ═══════════════════════════════════════════════
 #  srvctl credentials — ${domain}
 #  Oluşturulma: $(date '+%Y-%m-%d %H:%M:%S')
@@ -2424,7 +2890,9 @@ DB_PASS=${db_pass}
 REDIS_USER=${redis_user}
 REDIS_PASS=${redis_pass}
 REDIS_PREFIX=${redis_prefix}
+REDIS_WS_PASS=${redis_ws_pass}
 CREDS
+        mv -f -- "$tmp" "$creds_file"
     )
 }
 
@@ -2564,6 +3032,7 @@ cache.prefix = ${redis_prefix}
 # \$driver = RedisHandler::class) \$savePath bir DSN'dir; DSN üzerinden
 # ayarlamak için aşağıdaki satırı açın (varsayılan: FileHandler, KAPALI):
 # session.savePath = 'tcp://127.0.0.1:6379?auth[user]=${redis_user}&auth[pass]=${redis_pass}&prefix=${redis_prefix}'
+# Pano WebSocket Redis kimliği: shared/.redis-ws içindeki iki board.ws.* satırını buraya taşıyın
 ENVEOF
             )
             ;;
@@ -2702,13 +3171,101 @@ _domain_redis_queue_gate() {
 # gerekçe) burada KOŞULSUZ eklemek YERİNE sürüm bilgisine bağlanmıştır.
 _domain_build_redis_acl_line() {
     local redis_user="$1" redis_pass="$2" sname="$3" scripting_flag="$4"
-    local channel_status="${5:-unsupported}"
+    local channel_status="${5:-unsupported}" pubsub_status="${6:-unsupported}"
     local line="user ${redis_user} on >${redis_pass} ~${sname}:*"
     if [[ "$channel_status" == "supported" ]]; then
         line+=" resetchannels &${sname}:*"
     fi
-    line+=" +@all -@dangerous ${scripting_flag} +INFO -CONFIG -DEBUG -KEYS -SCAN -RANDOMKEY -FLUSHALL -FLUSHDB -SHUTDOWN"
+    line+=" +@all -@dangerous"
+    if [[ "$pubsub_status" == "supported" ]]; then
+        line+=" -pubsub|channels -pubsub|numsub -pubsub|numpat -pubsub|shardchannels -pubsub|shardnumsub"
+    fi
+    line+=" ${scripting_flag} +INFO -CONFIG -DEBUG -KEYS -SCAN -RANDOMKEY -FLUSHALL -FLUSHDB -SHUTDOWN"
     printf '%s' "$line"
+}
+
+# 6. argümanın kararı (core.sh _redis_pubsub_acl_mode); kanal ACL'i var ama PUBSUB alt komutları
+# kapatılamıyorsa (Redis 6.2-6.x ya da sürüm ölçülemedi) başka kiracının kanal adı görünür kalır:
+# ACL'e DOKUNULMAZ, operatör uyarılır. Durum kodu stdout'a, uyarı stderr'e gider.
+_domain_redis_pubsub_status() {
+    local major="$1" channel_status="$2" status
+    status=$(_redis_pubsub_acl_mode "$major")
+    if [[ "$channel_status" == "supported" && "$status" != "supported" ]]; then
+        warn "Redis PUBSUB alt komut ACL'i desteklenmiyor/belirsiz (${status}) — önbellek kullanıcısı PUBSUB CHANNELS/NUMSUB ile başka alanın kanal adını görebilir (Redis 7.0+ gerekir)."
+    fi
+    printf '%s' "$status"
+}
+
+# Pano WebSocket'in alan başına Redis kimliği: yalnız kendi önekli kanalında
+# PUBLISH/SUBSCRIBE, anahtar yok, başka komut yok ('+@pubsub'/'allchannels'/'nopass' yok;
+# komut kümesi ölçülerek doğrulandı). Saf string üretici. Kullanıcı
+# 'redisws_<sname>' dışındaysa ('default'ı yeniden yazmak dahil) ya da sname/parola beyaz
+# liste dışındaysa 1 döner ve HİÇBİR ŞEY basmaz (oynanmış değer ACL'e giremez).
+_domain_build_redis_ws_acl_line() {
+    local ws_user="$1" ws_pass="$2" sname="$3"
+    [[ "$sname" =~ ^[a-z0-9_]+$ && "$ws_user" == "redisws_${sname}" \
+        && "$ws_pass" =~ ^[A-Za-z0-9]+$ ]] || return 1
+    printf 'user %s on >%s resetkeys resetchannels &%s:request_board -@all +publish +subscribe' \
+        "$ws_user" "$ws_pass" "$sname"
+}
+
+# users.acl'e 'redisws_<sname>' satırını yazar (varsa önce siler); ACL LOAD'ı ÇAĞIRAN
+# yapar (tek seferde). Çıktı (stdout): satıra giren parola; kullanıcı oluşturulmadıysa
+# boş. Yalnız ci4 domain'ler için; kanal ACL'i desteklenmiyorsa/belirsizse kullanıcı
+# OLUŞTURULMAZ (kanal izolasyonu olmadan alan-başı kimlik bir şey sağlamaz).
+# Argümanlar: domain framework channel_status [mevcut_parola — geçersiz/boşsa yenisi üretilir]
+_domain_redis_ws_prepare() {
+    local domain="$1" framework="$2" channel_status="$3" ws_pass="${4:-}"
+    local sname; sname=$(safe_name "$domain")
+    local ws_user="redisws_${sname}"
+    local acl_file="${SRVCTL_REDIS_ACL_FILE:-/etc/redis/users.acl}"
+    _sed_inplace "$acl_file" "/^user ${ws_user} /d" 2>/dev/null || true
+    [[ "$framework" == "ci4" ]] || return 0
+    local default_rc=0
+    _redis_default_user_off || default_rc=$?
+    if (( default_rc != 0 )); then
+        local default_state="AÇIK"
+        (( default_rc == 2 )) && default_state="doğrulanamadı (parola yok ya da dinleyici güvenilmez)"
+        warn "Redis 'default' kullanıcısı CANLI ACL'de KAPALI doğrulanamadı: ${default_state} — board.ws.redisUser/redisPassword boşsa pano bağlantısı kimliksiz 'default' kullanıcıya düşer; 'user default off' satırını ekleyin ya da kimliği .env'e yazın."
+        if [[ "${REDIS_REQUIRE_DEFAULT_OFF:-true}" == "true" ]]; then
+            warn "REDIS_REQUIRE_DEFAULT_OFF=true — '${ws_user}' OLUŞTURULMADI (fail-closed)"
+            return 1
+        fi
+    fi
+    if [[ "$channel_status" != "supported" ]]; then
+        warn "Redis kanal ACL'i desteklenmiyor/belirsiz (${channel_status}) — pano WebSocket kimliği '${ws_user}' OLUŞTURULMADI (kanal izolasyonu olmadan alan-başı kimlik güvenlik sağlamaz; Redis 6.2+ gerekir)."
+        return 0
+    fi
+    [[ "$ws_pass" =~ ^[A-Za-z0-9]+$ ]] || ws_pass=$(generate_password 24)
+    local ws_line
+    ws_line=$(_domain_build_redis_ws_acl_line "$ws_user" "$ws_pass" "$sname") \
+        || { warn "Pano WebSocket ACL satırı üretilemedi (${domain}) — '${ws_user}' OLUŞTURULMADI"; return 0; }
+    printf '%s\n' "$ws_line" >> "$acl_file"
+    printf '%s' "$ws_pass"
+}
+
+# Pano WebSocket parola dosyası (<alan>/shared/.redis-ws, 0600, sahip web_<sname>): WEB
+# KULLANICISI olarak yazılır. Kök, web kullanıcısının yazabildiği 'shared/' içinde
+# dosya oluşturmaz/chown/chmod etmez (kiracı dosyayı silip sembolik bağ koyar, kök
+# izlerdi — bkz. core.sh _reject_symlink); yalnız lstat tabanlı doğrular. Parola stdin ile.
+_domain_redis_ws_write_file() {
+    local domain="$1" web_user="$2" ws_user="$3" ws_pass="$4"
+    local file="${WEB_ROOT}/${domain}/shared/.redis-ws"
+    if [[ -L "$file" ]]; then
+        security_event "SEMBOLİK BAĞ REDDEDİLDİ (pano WebSocket parola dosyası): '${file}' — yazılmadı"
+        return 1
+    fi
+    command -v runuser >/dev/null 2>&1 \
+        || { warn "runuser bulunamadı (util-linux) — pano WebSocket parola dosyası yazılamadı"; return 1; }
+    # shellcheck disable=SC2016  # betik METNİ web kullanıcısının kabuğunda genişler
+    printf 'board.ws.redisUser = %s\nboard.ws.redisPassword = %s\n' "$ws_user" "$ws_pass" \
+        | runuser -u "$web_user" -- bash -c \
+            'umask 077; t=$(mktemp "$1.XXXXXX") || exit 1; cat > "$t" && mv -f -- "$t" "$1" || { rm -f -- "$t"; exit 1; }' \
+            _ "$file" || return 1
+    if [[ -L "$file" || "$(_stat_owner "$file")" != "$web_user" || "$(_stat_mode "$file")" != "600" ]]; then
+        warn "Pano WebSocket parola dosyası beklenen sahip/izinde değil (${file}: ${web_user} 600)"
+        return 1
+    fi
 }
 
 # Domain'in Redis EVAL/Lua (scripting) durumunu (.srvctl-meta) BEYAZ LİSTEDEN
@@ -2947,6 +3504,7 @@ _domain_add() {
     _domain_add_rollback() {
         [[ "${_DOMAIN_ADD_ROLLBACK_DONE:-0}" == "1" ]] && return 0
         _DOMAIN_ADD_ROLLBACK_DONE=1
+        [[ -z "${acl_snap:-}" ]] || rm -f -- "$acl_snap"
         warn "Domain add tamamlanamadı — kısmi kaynaklar geri alınıyor: ${domain}"
 
         [[ -n "${domain:-}" ]] || return 0
@@ -2999,6 +3557,10 @@ _domain_add() {
     current=$((current + 1))
     step "${current}/${total}" "Dizin yapısı oluşturuluyor..."
 
+    # Kökün açtığı günlük dizini pool/vhost üretiminden ÖNCE (vhost var olmayan dizini gösterirse nginx -t düşer).
+    _domain_log_dir_ensure "$domain" "$web_user" \
+        || error "Kök günlük dizini kök-yalnız kurulamadı: ${SRVCTL_DOMAIN_LOG_ROOT}/${domain} (yukarıdaki güvenlik olayına bakın)"
+
     mkdir -p "${base}"/{public_html,private,logs,tmp,sessions,releases,shared}
     mkdir -p "${base}/private"/{app,modules,system,vendor}
     mkdir -p "${base}/private/writable"/{cache,logs,session,uploads}
@@ -3022,9 +3584,10 @@ _domain_add() {
     esac
 
     # Chroot için gerekli dizinler
-    mkdir -p "${base}"/{dev,etc,lib,lib64}
-    mkdir -p "${base}/usr"/{lib,share/zoneinfo}
-    mkdir -p "${base}/etc/ssl/certs"
+    # Operatörün umask'ı (ör. 077) FPM'in okuyacağı chroot dizinlerini kapatmasın: her biri açık 0755
+    # (her seviye ayrı argüman: '-m' ara dizinlere değil yalnız listelenenlere uygulanır)
+    # shellcheck disable=SC2174
+    mkdir -p -m 0755 "${base}"/{dev,etc,lib,lib64,usr,usr/lib,usr/share,usr/share/zoneinfo,etc/ssl,etc/ssl/certs}
 
     # İzinler — Yeni sahiplik modeli (T1, RC1): base root:root 751, leaf'ler web_user.
     # NOT: eski 'chmod o-rwx' + 'setfacl o::---' KALDIRILDI — base artık root:root ve
@@ -3082,7 +3645,10 @@ _domain_add() {
     cp -r /usr/share/zoneinfo "${base}/usr/share/" 2>/dev/null || true
 
     # PHP-FPM, Eklentiler (Extensions) ve Shared Libraries
-    _apply_chroot_php_deps "${base}" "${php_version}"
+    _apply_chroot_php_deps "${base}" "${php_version}" \
+        || error "Chroot kütüphane kopyası reddedildi: ${domain} (yukarıdaki güvenlik olayına bakın)"
+    _chroot_bootid_ensure "${base}" \
+        || warn "boot_id salt okur bağı kurulamadı (${domain}) — bağlı küçük resimler çıkmaz; 'srvctl domain repair ${domain}' ile tekrar deneyin"
 
     success "Chroot ortamı hazır"
 
@@ -3281,6 +3847,13 @@ SQL
     current=$((current + 1))
     step "${current}/${total}" "Redis ACL ekleniyor..."
 
+    # Dinleyici güveni ve users.acl kopyası bu bölümün başında BİR KEZ alınır; güvenilmezse dosyaya
+    # hiç dokunulmadan çıkılır (EXIT tuzağı yarım domain'i geri alır).
+    local acl_snap=""
+    if ! _redis_acl_gate || ! acl_snap=$(_redis_acl_snapshot); then
+        error "Redis dinleyicisi doğrulanamadı ya da users.acl kopyası alınamadı — /etc/redis/users.acl'e DOKUNULMADI, domain eklenmedi; Redis'i doğrulayıp tekrar deneyin."
+    fi
+
     # Mevcut ACL'den aynı kullanıcıyı sil (varsa) — KARAR 2: atomik/portable
     # _sed_inplace (bkz. core.sh) ile, çıplak GNU-only 'sed -i' yerine.
     _sed_inplace /etc/redis/users.acl "/^user ${redis_user} /d" 2>/dev/null || true
@@ -3325,9 +3898,13 @@ SQL
     read -r scripting_flag scripting_status redis_queue_reason <<< \
         "$(_domain_redis_queue_gate "$base_scripting_flag" "$base_scripting_status" "$redis_queue_requested")"
 
-    local acl_line
-    acl_line=$(_domain_build_redis_acl_line "$redis_user" "$redis_pass" "$sname" "$scripting_flag" "$channel_status")
+    local acl_line pubsub_status
+    pubsub_status=$(_domain_redis_pubsub_status "$redis_major" "$channel_status")
+    acl_line=$(_domain_build_redis_acl_line "$redis_user" "$redis_pass" "$sname" "$scripting_flag" "$channel_status" "$pubsub_status")
     echo "$acl_line" >> /etc/redis/users.acl
+    local redis_ws_pass
+    redis_ws_pass=$(_domain_redis_ws_prepare "$domain" "$framework" "$channel_status") \
+        || error "Pano WebSocket kimliği OLUŞTURULMADI (${domain}) — Redis 'default' kullanıcısı açık ya da kapalı doğrulanamadı (REDIS_REQUIRE_DEFAULT_OFF=true); domain add geri alınıyor. Çözüm: 'user default off' ekleyin ya da bilinçli olarak REDIS_REQUIRE_DEFAULT_OFF=false verin"
 
     # ACL'i yeniden yükle
     local redis_admin_pass
@@ -3348,7 +3925,7 @@ SQL
         # 'restart redis-server' fallback'i BİLEREK KALDIRILDI — ACL dosyası
         # sözdizimi hatası içeriyorsa restart TÜM domainlerin Redis'ini
         # çökertebilir (bkz. _domain_repair'daki AYNI gerekçe).
-        if ! _redis_acl_load "$redis_admin_pass"; then
+        if ! _redis_acl_load_or_restore "$redis_admin_pass" "$acl_snap"; then
             warn "GÜVENLİK: Redis ACL bu domain için CANLI kural kümesine UYGULANMADI (${domain}) — anahtar alanı VE kanal izolasyonu kontrolleri YÜRÜRLÜKTE DEĞİL. Redis'in kendi hata metni yukarıda. 'systemctl restart redis-server' BİLEREK DENENMEDİ (ACL dosyası bozuksa restart TÜM domainlerin Redis'ini çökertebilir) — /etc/redis/users.acl'i elle inceleyip 'srvctl domain repair ${domain}' ile tekrar deneyin."
             log_action "domain add: Redis ACL LOAD başarısız (${domain}) — kanal izolasyonu YÜRÜRLÜKTE DEĞİL"
         fi
@@ -3410,12 +3987,8 @@ SQL
     current=$((current + 1))
     step "${current}/${total}" "Logrotate yapılandırılıyor..."
 
-    render_template "${SRVCTL_TEMPLATES}/logrotate/domain.tpl" \
-        "DOMAIN=${domain}" \
-        "WEB_USER=${web_user}" \
-        "WEB_ROOT=${WEB_ROOT}" \
-        "PHP_VERSION=${php_version}" \
-        > "/etc/logrotate.d/srvctl-${sname}"
+    _domain_write_logrotate "$domain" "$sname" "$web_user" "$php_version" \
+        || error "Logrotate dosyası yazılamadı: srvctl-${sname}"
 
     success "Logrotate aktif"
     # ─── 11. cgroups slice + seccomp (Faz 1) ───
@@ -3426,12 +3999,17 @@ SQL
     # ─── Credentials Dosyası (umask 077 + 0600 root:root) ───
     _domain_write_credentials "$domain" "$base" "$web_user" "$php_version" \
         "$db_name" "$db_user" "$db_pass" \
-        "$redis_user" "$redis_pass" "${sname}:"
+        "$redis_user" "$redis_pass" "${sname}:" "$redis_ws_pass"
 
     # ─── shared/.env iskeleti (framework'e göre; zaten varsa dokunulmaz) ───
     _domain_write_env_skeleton "$domain" "$base" "$web_user" "$framework" \
         "$db_name" "$db_user" "$db_pass" \
         "$redis_user" "$redis_pass" "${sname}:"
+
+    if [[ -n "$redis_ws_pass" ]]; then
+        _domain_redis_ws_write_file "$domain" "$web_user" "redisws_${sname}" "$redis_ws_pass" \
+            || warn "Pano WebSocket parola dosyası YAZILAMADI (${domain}) — 'srvctl domain repair ${domain}' ile tekrar deneyin"
+    fi
 
     # ─── Hoşgeldin sayfası ───
     cat > "${base}/public_html/index.php" << 'INDEXPHP'
@@ -3615,8 +4193,11 @@ _domain_purge_resources() {
     aa-disable "/etc/apparmor.d/srvctl-${sname}-cli" >/dev/null 2>&1 || true
     rm -f -- "/etc/apparmor.d/srvctl-${sname}-cli"
 
-    # 8. Logrotate
-    rm -f -- "/etc/logrotate.d/srvctl-${sname}"
+    # 8. Logrotate + kök günlük dizini (vhost silindi ve nginx yeniden yüklendi; alan adı doğrulanmadan silinmez)
+    rm -f -- "${SRVCTL_LOGROTATE_DIR:-/etc/logrotate.d}/srvctl-${sname}"
+    if validate_domain "$domain" && [[ -n "${SRVCTL_DOMAIN_LOG_ROOT:-}" ]]; then
+        rm -rf -- "${SRVCTL_DOMAIN_LOG_ROOT:?}/${domain}"
+    fi
 
     # 9. MariaDB — HER İKİ host için DROP USER (localhost + 127.0.0.1) HER ZAMAN;
     #    DROP DATABASE yalnız bu çalıştırmadan ÖNCE VAR DEĞİLSE (B3).
@@ -3631,6 +4212,7 @@ _domain_purge_resources() {
 
     # 10. Redis ACL — KARAR 2: atomik/portable _sed_inplace (bkz. core.sh).
     _sed_inplace /etc/redis/users.acl "/^user ${redis_user} /d" >/dev/null 2>&1 || true
+    _sed_inplace "${SRVCTL_REDIS_ACL_FILE:-/etc/redis/users.acl}" "/^user redisws_${sname} /d" >/dev/null 2>&1 || true
     systemctl restart redis-server >/dev/null 2>&1 || true
 
     # 11. SSL sertifikası — yalnız bu çalıştırmadan ÖNCE VAR DEĞİLSE (B3).
@@ -3641,7 +4223,9 @@ _domain_purge_resources() {
     fi
 
     # 12. Dosya ağacı + hardened state (H2: eskiden yalnız rollback biliyordu).
-    if [[ -e "$base" && ! -L "$base" ]]; then
+    if ! _chroot_bootid_umount "$base"; then
+        warn "boot_id bağı çözülemedi — '${base}' SİLİNMEDİ (bağ üzerinden rm -rf yapılmaz); bağı çözüp dizini elle silin"
+    elif [[ -e "$base" && ! -L "$base" ]]; then
         rm -rf -- "$base"
     fi
     rm -rf -- "${SRVCTL_STATE_DIR:-/nonexistent}/${domain}" 2>/dev/null || true
@@ -4130,6 +4714,179 @@ ProtectKernelTunables=true"
 # ───────────────────────────────────────────────────────────────
 #  domain clone <kaynak> <hedef> [--skip-custom-d]
 # ───────────────────────────────────────────────────────────────
+
+# Kaynak alanın shared/, public_html/, private/ ağaçlarında adı .env ya da .env.* olan her giriş düz dosya
+# değilse (bağ, dizin, FIFO...) ya da ağaç taranamazsa 1 (rsync -a bağı olduğu gibi taşırdı).
+_domain_clone_src_env_check() {
+    local src_base="$1" root bad
+    for root in shared public_html private; do
+        [[ -e "${src_base}/${root}" || -L "${src_base}/${root}" ]] || continue
+        if [[ -L "${src_base}/${root}" ]]; then
+            security_event "KLON REDDEDİLDİ: '${src_base}/${root}' sembolik bağ"
+            return 2
+        fi
+        bad=$(find "${src_base}/${root}" -xdev \( -name .env -o -name '.env.*' \) ! -type f -print) \
+            || { security_event "KLON REDDEDİLDİ: '${src_base}/${root}' taranamadı"; return 1; }
+        if [[ -n "$bad" ]]; then
+            security_event "KLON REDDEDİLDİ: '${bad%%$'\n'*}' sembolik bağ ya da düz dosya değil"
+            [[ -L "${bad%%$'\n'*}" ]] && return 2
+            return 1
+        fi
+    done
+}
+
+# Kaynak alanın '.credentials' gizli DEĞERLERİNİ (boş olanlar hariç) satır satır stdout'a yazar; çağıran $(...) ile
+# yakalar, argv/log/çıktıya basılmaz. Sahiplik kapısı read_credentials'ta (tamper -> çıkış).
+# Anahtar listesi _DOMAIN_CRED_SECRET_KEYS (şablonla uyumu bir test kilitler).
+_domain_clone_src_secrets() {
+    local k v
+    read_credentials "$1"
+    for k in "${_DOMAIN_CRED_SECRET_KEYS[@]}"; do local "$k="; done
+    read_kv_file "${WEB_ROOT}/${1}/.credentials" "${_DOMAIN_CRED_SECRET_KEYS[@]}"
+    for k in "${_DOMAIN_CRED_SECRET_KEYS[@]}"; do
+        v="${!k}"
+        if [[ -n "$v" ]]; then printf '%s\n' "$v"; fi
+    done
+    return 0
+}
+
+# Framework'ün yeniden üretilebilir önbellekleri: klonda taramadan ve kopyadan (rsync --exclude) hariç.
+# Desenler rsync'in uç-eşleşmesidir; _domain_clone_cache_path aynı kümeyi mutlak yol için sınar.
+_DOMAIN_CLONE_CACHE_EXCLUDES=('bootstrap/cache/*.php' 'writable/cache/*' 'var/cache/*')
+_domain_clone_cache_path() {
+    case "$1" in
+        */writable/cache/*|*/var/cache/*) return 0 ;;
+        */bootstrap/cache/*.php) [[ "${1%/*}" == */bootstrap/cache ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+# Kaynağın public_html/private/shared ağaçlarında '.credentials' gizli değerlerini (sabit dize) arar; KAYNAK web kullanıcısı
+# kimliğiyle (kök bağ izlemez). Değerler ortamla geçer, grep'e '-f /dev/fd/N' ile verilir: argv'de değer yok.
+# '.env'/'.env.*' (klonda temizlenir), önbellekler ve kopyalanmayan shared/.redis-ws hariç.
+# 0 = temiz, 1 = eşleşme (yalnız DOSYA YOLLARI uyarı olarak basılır, değer asla), 2 = taranamadı.
+_domain_clone_src_secret_scan() {
+    local src_base="$1" web_user="$2" secrets="$3" out f
+    local -a hits=()
+    [[ -n "$secrets" ]] || return 0
+    command -v runuser >/dev/null 2>&1 \
+        || { warn "runuser bulunamadı (util-linux) — kaynak ağaç taranamadı"; return 2; }
+    # shellcheck disable=SC2016  # betik METNİ kaynak web kullanıcısının kabuğunda genişler
+    out=$(SRVCTL_CS_SEC="$secrets" runuser -u "$web_user" -- bash -c '
+        for r in "$@"; do
+            [[ -d "$r" && ! -L "$r" ]] || continue
+            grep -rlF -f <(printf "%s\n" "$SRVCTL_CS_SEC") --exclude=.env --exclude=".env.*" -- "$r"
+            (( $? <= 1 )) || exit 3
+        done
+    ' _ "${src_base}/public_html" "${src_base}/private" "${src_base}/shared") || return 2
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        _domain_clone_cache_path "$f" && continue
+        [[ "$f" == "${src_base}/shared/"* && "${f}/" == */.redis-ws/* ]] && continue
+        hits+=("$f")
+    done <<< "$out"
+    (( ${#hits[@]} )) || return 0
+    for f in "${hits[@]:0:20}"; do warn "  gizli değer içeren dosya: $(printf '%q' "$f")"; done
+    (( ${#hits[@]} <= 20 )) || warn "  ... ve $(( ${#hits[@]} - 20 )) dosya daha"
+    return 1
+}
+
+# Hedef .env'i hedef web kullanıcısı kimliğiyle düzenler: kök, kiracının yazabildiği dizinde dosya açmaz/izlemez.
+# Kaynağın kimlikleri hedefte kalmaz: board.ws.*, cache.redis.*, REDIS_PASSWORD/URL/USERNAME ve 'auth[' içeren
+# her satır (session.savePath yorumu dahil) silinir; '#', '//' ya da ';' ile yoruma alınmış kimlik/önek satırları
+# da silinir; cache.prefix/REDIS_PREFIX hedef önekine, database.default.(database|username|password),
+# DB_*, DATABASE_URL hedefin DB kimliğine çekilir; database.default.DSN, diğer TÜM database.<grup>.(hostname|
+# database|username|password|DSN) ve DB_URL silinir; CI4'ün alt çizgili biçimi database_<grup>_<anahtar> noktalı
+# biçimle aynı işlenir; kaynak alan adı hedefle değişir. Ek olarak (anahtar
+# dönüşümlerinden SONRA) kaynağın '.credentials' gizli değerlerinden birini içeren her kalan satır silinir.
+# Dizin yoksa 0; bağ/dizin-olmayan yol, runuser yok ya da düzenleme başarısızsa uyarı + 1. DB parolası ve gizli
+# değerler argv'ye değil ortama konur.
+# Anahtar eşleşmeleri büyük/küçük harfe duyarsızdır (nocasematch).
+# Argümanlar: dizin web_user kaynak_alan hedef_alan hedef_önek db_adı db_kullanıcı db_parola [gizli_değerler(satır satır)]
+# Web kullanıcısı kimliğiyle dizinin altındaki (-xdev, bağ izlenmez) tüm .env ve .env.* dosyaları düzenlenir; bunlardan biri
+# düz dosya değilse hiçbiri düzenlenmeden 1 döner.
+_domain_clone_env_edit() {
+    local envf="$1" web_user="$2" src="$3" dst="$4" prefix="$5" db_name="$6" db_user="$7" db_pass="$8" rc=0
+    [[ -e "$envf" || -L "$envf" ]] || return 0
+    if [[ -L "$envf" || ! -d "$envf" ]]; then
+        security_event "KLON .env REDDEDİLDİ: '${envf}' sembolik bağ ya da dizin değil — düzenlenmedi"
+        return 1
+    fi
+    command -v runuser >/dev/null 2>&1 \
+        || { warn "runuser bulunamadı (util-linux) — klon .env düzenlenemedi: ${envf}"; return 1; }
+    # shellcheck disable=SC2016  # betik METNİ web kullanıcısının kabuğunda genişler
+    SRVCTL_CE_DBN="$db_name" SRVCTL_CE_DBU="$db_user" SRVCTL_CE_DBP="$db_pass" SRVCTL_CE_SEC="${9:-}" \
+    runuser -u "$web_user" -- bash -c '
+        umask 077
+        shopt -s nocasematch
+        f=$1; src=$2; dst=$3; pre=$4
+        dbn=${SRVCTL_CE_DBN:-}; dbu=${SRVCTL_CE_DBU:-}; dbp=${SRVCTL_CE_DBP:-}
+        [[ -n "$dbn" && -n "$dbu" && -n "$dbp" ]] || exit 1
+        sq=$(printf "\047")
+        pfx="([[:space:]]|#|;|//)*"
+        kdel="^${pfx}(export[[:space:]]+)?(board\.ws\.|cache\.redis\.|REDIS_(PASSWORD|URL|USERNAME)[[:space:]]*=|DB_URL[[:space:]]*=)"
+        kdbg="^${pfx}(export[[:space:]]+)?database\.([^.[:space:]=]+)\.(hostname|database|username|password|DSN)[[:space:]]*="
+        kdbu="^${pfx}(export[[:space:]]+)?database_([^[:space:]=]+)_(hostname|database|username|password|DSN)[[:space:]]*="
+        kcm="^[[:space:]]*(#|;|//)${pfx}(export[[:space:]]+)?(cache\.prefix|REDIS_PREFIX|database[._]default[._](database|username|password)|DB_(DATABASE|USERNAME|PASSWORD)|DATABASE_URL)[[:space:]]*="
+        kpre="^([[:space:]]*cache\.prefix[[:space:]]*=).*"
+        rpre="^([[:space:]]*(export[[:space:]]+)?REDIS_PREFIX[[:space:]]*=).*"
+        kdb="^([[:space:]]*database[._]default[._](database|username|password)[[:space:]]*=[[:space:]]*).*"
+        ldb="^([[:space:]]*(export[[:space:]]+)?DB_(DATABASE|USERNAME|PASSWORD)[[:space:]]*=).*"
+        udb="^([[:space:]]*(export[[:space:]]+)?DATABASE_URL[[:space:]]*=)"
+        qre="[?]([^\"${sq}]*)"
+        secs=()
+        while IFS= read -r sv; do [[ -n "$sv" ]] && secs+=("$sv"); done <<< "${SRVCTL_CE_SEC:-}"
+        ed() {
+            t=$(mktemp "$1.XXXXXX") || exit 1
+            chmod "$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1")" "$t" || exit 1
+            while IFS= read -r l || [[ -n "$l" ]]; do
+                l="${l//"$src"/$dst}"
+                [[ "$l" == *"auth["* ]] && continue
+                [[ "$l" =~ $kdel || "$l" =~ $kcm ]] && continue
+                if [[ "$l" =~ $kdbg || "$l" =~ $kdbu ]]; then
+                    g="${BASH_REMATCH[3]}"; kk="${BASH_REMATCH[4]}"
+                    [[ "$g" == default && "$kk" != DSN ]] || continue
+                fi
+                if [[ "$l" =~ $kpre ]]; then
+                    l="${BASH_REMATCH[1]} ${pre}"
+                elif [[ "$l" =~ $rpre ]]; then
+                    l="${BASH_REMATCH[1]}${pre}"
+                elif [[ "$l" =~ $kdb ]]; then
+                    case "${BASH_REMATCH[2]}" in
+                        database) l="${BASH_REMATCH[1]}${dbn}" ;;
+                        username) l="${BASH_REMATCH[1]}${dbu}" ;;
+                        *)        l="${BASH_REMATCH[1]}${dbp}" ;;
+                    esac
+                elif [[ "$l" =~ $ldb ]]; then
+                    case "${BASH_REMATCH[3]}" in
+                        DATABASE) l="${BASH_REMATCH[1]}${dbn}" ;;
+                        USERNAME) l="${BASH_REMATCH[1]}${dbu}" ;;
+                        *)        l="${BASH_REMATCH[1]}${dbp}" ;;
+                    esac
+                elif [[ "$l" =~ $udb ]]; then
+                    h="${BASH_REMATCH[1]}"; q="serverVersion=8.0.32&charset=utf8mb4"
+                    [[ "$l" =~ $qre ]] && q="${BASH_REMATCH[1]}"
+                    l="${h}\"mysql://${dbu}:${dbp}@127.0.0.1:3306/${dbn}?${q}\""
+                fi
+                for sv in ${secs[@]+"${secs[@]}"}; do
+                    [[ "$l" == *"$sv"* ]] && continue 2
+                done
+                printf "%s\n" "$l"
+            done < "$1" > "$t" && mv -f -- "$t" "$1" || { rm -f -- "$t"; exit 1; }
+        }
+        lst=$(mktemp) || exit 1
+        trap "rm -f -- \"\$lst\"" EXIT
+        find "$f" -xdev \( -name .env -o -name ".env.*" \) ! -type f -print > "$lst" || exit 1
+        [[ -s "$lst" ]] && exit 3
+        find "$f" -xdev \( -name .env -o -name ".env.*" \) -type f -print0 > "$lst" || exit 1
+        while IFS= read -r -d "" p; do ed "$p"; done < "$lst"
+    ' _ "$envf" "$src" "$dst" "$prefix" || rc=$?
+    (( rc == 0 )) && return 0
+    (( rc == 3 )) && security_event "KLON .env REDDEDİLDİ: '${envf}' altında .env/.env.* bağ ya da düz dosya değil — düzenlenmedi"
+    warn "Klon .env düzenlemesi başarısız: ${envf}"
+    return 1
+}
+
 _domain_clone() {
     local src="" dst="" skip_custom_d=0 arg
     for arg in "$@"; do
@@ -4144,12 +4901,34 @@ _domain_clone() {
     domain_exists "$dst" && error "Hedef domain zaten mevcut: ${dst}"
 
     local src_base="${WEB_ROOT}/${src}"
+    # Kök, kiracının yazabildiği alan dizininde '.credentials' okumaz (bağ izlenirdi): önce harden-fs.
+    _dir_root_only "$src_base" \
+        || security_error "Klon reddedildi: '${src}' alan dizini kök sahipli/grup-diğer yazılamaz değil. Ne yapmalı: önce 'srvctl security harden-fs ${src} --apply', sonra klonlayın."
+    local chk_rc=0
+    _domain_clone_src_env_check "$src_base" || chk_rc=$?
+    case "$chk_rc" in
+        0) ;;
+        2) error "Klon reddedildi: '${src}' deploy edilmiş bir alan — deploy düzeninde 'public_html' ve '.env' dosyaları sembolik bağdır ve srvctl kökü bağları izlemediği için klonlanamaz. Ne yapmalı: yeni alanı 'srvctl domain add <yeni-alan>' ile açın, depoyu oraya 'srvctl deploy' ile yayınlayın." ;;
+        *) error "Klon reddedildi: kaynak .env düz dosya değil ya da taranamadı (ayrıntı yukarıda)" ;;
+    esac
     local src_sname; src_sname=$(safe_name "$src")
     local dst_sname; dst_sname=$(safe_name "$dst")
 
     # Kimlikleri dosyaya güvenmeden safe_name'den türet; PHP'yi doğrula
     local src_php; src_php=$(_derive_php "$src" "${DEFAULT_PHP_VERSION}")
     local src_db="db_${src_sname}"
+    local src_secrets
+    src_secrets=$(_domain_clone_src_secrets "$src") \
+        || error "Klon reddedildi: '${src}' .credentials gizli değerleri okunamadı — kaynağın kimlikleri hedefte temizlenemeyeceği için devam edilmez"
+    # Hedefte HİÇBİR şey oluşmadan önce: gizli değer .env ve önbellek dışında bir dosyada duruyorsa klon yok.
+    local scan_rc=0
+    _domain_clone_src_secret_scan "$src_base" "web_${src_sname}" "$src_secrets" || scan_rc=$?
+    case "$scan_rc" in
+        0) ;;
+        1) security_event "KLON REDDEDİLDİ: ${src} kaynağının .credentials gizli değerleri .env dışındaki dosyalarda geçiyor (yollar yukarıda)"
+           error "Klon reddedildi: yukarıda yolu yazılı dosyalarda '${src}' alanının gizli değerleri var; kopyalanırsa hedefte kalır. Ne yapmalı: gizli değeri o dosyadan çıkarıp '.env' dosyasına taşıyın (kod .env'den okusun) ya da dosya bir önbellekse silin, sonra yeniden klonlayın." ;;
+        *) error "Klon reddedildi: kaynak ağaç gizli değerler için taranamadı (ayrıntı yukarıda)" ;;
+    esac
 
     # Yapılandırma override'ları taranamaz/reddedilirse HİÇBİR şey oluşturulmadan dur
     # (yarım hedef domain bırakma).
@@ -4168,6 +4947,11 @@ _domain_clone() {
     local dst_base="${WEB_ROOT}/${dst}"
     local dst_web_user="web_${dst_sname}"
     local dst_db="db_${dst_sname}"
+    # Hedef DB kimliği .credentials'tan (kaynak .env'e değil); kaynak .env kopyalanmadan ÖNCE okunur.
+    read_credentials "$dst"
+    local dst_db_user="$DB_USER" dst_db_pass="$DB_PASS"
+    [[ -n "$dst_db_user" && -n "$dst_db_pass" ]] \
+        || error "Hedef DB kimliği .credentials'ta yok: ${dst} — klon durduruldu (kaynak .env kopyalanmadı)"
 
     # Per-domain conf override'larını klona taşı — klonun amacı kaynağın
     # DAVRANIŞINI taşımaktır; memory_limit/client_max_body_size gibi ayarlar
@@ -4177,13 +4961,14 @@ _domain_clone() {
         || error "Klon durduruldu: override dosyaları kopyalanmadı (hedef domain oluşturuldu — gerekirse: srvctl domain remove ${dst})"
 
     step "2/4" "Dosyalar kopyalanıyor..."
+    local -a cache_ex=() cp_pat
+    for cp_pat in "${_DOMAIN_CLONE_CACHE_EXCLUDES[@]}"; do cache_ex+=(--exclude "$cp_pat"); done
     if [[ -d "${src_base}/public_html" ]]; then
-        rsync -a --delete --exclude 'releases/' --exclude '.credentials' --exclude '.deploy-repo' \
-            "${src_base}/public_html/" "${dst_base}/public_html/" 2>/dev/null || \
-            cp -a "${src_base}/public_html/." "${dst_base}/public_html/" 2>/dev/null || true
+        rsync -a --delete --exclude 'releases/' --exclude '.credentials' --exclude '.deploy-repo' "${cache_ex[@]}" \
+            "${src_base}/public_html/" "${dst_base}/public_html/" 2>/dev/null || true
     fi
-    [[ -d "${src_base}/private" ]] && rsync -a "${src_base}/private/" "${dst_base}/private/" 2>/dev/null || true
-    [[ -d "${src_base}/shared"  ]] && rsync -a "${src_base}/shared/"  "${dst_base}/shared/"  2>/dev/null || true
+    [[ -d "${src_base}/private" ]] && rsync -a "${cache_ex[@]}" "${src_base}/private/" "${dst_base}/private/" 2>/dev/null || true
+    [[ -d "${src_base}/shared"  ]] && rsync -a --exclude '.redis-ws' "${cache_ex[@]}" "${src_base}/shared/"  "${dst_base}/shared/"  2>/dev/null || true
     chown -R "${dst_web_user}:${dst_web_user}" "${dst_base}/public_html" "${dst_base}/private" "${dst_base}/shared" 2>/dev/null || true
     success "Dosyalar kopyalandı"
 
@@ -4197,16 +4982,23 @@ _domain_clone() {
     fi
 
     step "4/4" "Yapılandırma referansları güncelleniyor..."
-    for envf in "${dst_base}/shared/.env" "${dst_base}/public_html/.env"; do
-        # KARAR 2: atomik/portable _sed_inplace (bkz. core.sh) — bu dosyalar
-        # DB_PASSWORD/APP_KEY gibi sırlar içerir, atomik yazım önemlidir.
-        [[ -f "$envf" ]] && { _sed_inplace "$envf" "s|${src}|${dst}|g" || true; }
+    local env_failed=false envf
+    for envf in "${dst_base}/shared" "${dst_base}/public_html" "${dst_base}/private"; do
+        _domain_clone_env_edit "$envf" "$dst_web_user" "$src" "$dst" "${dst_sname}:" \
+            "$dst_db" "$dst_db_user" "$dst_db_pass" "$src_secrets" || env_failed=true
     done
+    if $env_failed; then
+        warn "Klon .env düzenlemesi BAŞARISIZ — kaynağın kimliği hedefte kalmış olabilir: ${dst_base}"
+        log_action "DOMAIN CLONE .env HATASI: ${src} -> ${dst}"
+        return 1
+    fi
     success "Tamamlandı"
 
     echo ""
-    warn "Hedef DB şifresi yeni üretildi — ${dst_base}/.credentials dosyasına bakın ve .env'i güncelleyin."
+    warn "Hedef DB kimliği .env'e yazıldı; Redis kimliği (REDIS_*/cache.redis.*) kaynaktan KALDIRILDI — ${dst_base}/.credentials dosyasından ekleyin."
+    warn "APP anahtarı (APP_KEY/APP_SECRET/encryption.key) kaynakla AYNI taşındı. Klon başka bir müşteriye/sahibe aitse kaynak sitenin şifreli verileri ve imzaları bu anahtarla çözülebilir/taklit edilebilir — farklı sahipse anahtarı yenileyin ve şifreli verileri yeniden şifreleyin."
     log_action "DOMAIN CLONE: ${src} -> ${dst}"
+    log_action "DOMAIN CLONE UYARI: APP anahtarı klonda aynen taşındı: ${src} -> ${dst}"
 }
 
 # ───────────────────────────────────────────────────────────────
@@ -4218,15 +5010,24 @@ _domain_suspend() {
     domain_exists "$domain" || error "Domain bulunamadı: ${domain}"
 
     local base="${WEB_ROOT}/${domain}"
+    _dir_root_only "$base" \
+        || security_error "domain suspend REDDEDİLDİ (${domain}): alan dizini kök sahipli/grup-diğer yazılamaz değil — önce 'srvctl security harden-fs ${domain} --apply'"
     local vhost="/etc/nginx/sites-available/${domain}.conf"
     [[ -f "$vhost" ]] || error "Nginx vhost bulunamadı: ${vhost}"
 
     info "Bakım moduna alınıyor: ${domain}"
 
-    # maintenance.html'i public_html'e render et
+    # maintenance.html: public_html'i kiracı yazabildiğinden WEB KULLANICISI olarak
+    # geçici dosya + rename (bkz. _domain_redis_ws_write_file); kök bu yola yazmaz.
     if [[ -f "${SRVCTL_TEMPLATES}/nginx/maintenance.html" ]]; then
+        command -v runuser >/dev/null 2>&1 \
+            || error "runuser bulunamadı (util-linux) — maintenance.html yazılamadı"
+        # shellcheck disable=SC2016  # betik METNİ web kullanıcısının kabuğunda genişler
         render_template "${SRVCTL_TEMPLATES}/nginx/maintenance.html" "DOMAIN=${domain}" \
-            > "${base}/public_html/maintenance.html"
+            | runuser -u "web_$(safe_name "$domain")" -- bash -c \
+                'umask 077; t=$(mktemp "$1.XXXXXX") || exit 1; cat > "$t" && chmod -- 0644 "$t" && mv -f -- "$t" "$1" || { rm -f -- "$t"; exit 1; }' \
+                _ "${base}/public_html/maintenance.html" \
+            || error "maintenance.html yazılamadı: ${base}/public_html/maintenance.html"
     fi
 
     # Bakım bloğunu vhost'a idempotent ekle (KARAR 2: atomik/portable
@@ -4301,7 +5102,8 @@ _domain_php_switch() {
 
     step "1/5" "Chroot kütüphaneleri (php${new_ver}-fpm)..."
     # PHP-FPM, Eklentiler (Extensions) ve Shared Libraries
-    _apply_chroot_php_deps "${base}" "${new_ver}"
+    _apply_chroot_php_deps "${base}" "${new_ver}" \
+        || error "Chroot kütüphane kopyası reddedildi: ${domain} — 'srvctl security harden-fs ${domain} --apply' sonrası tekrar deneyin"
     success "Chroot kütüphaneleri güncellendi"
 
     step "2/5" "PHP-FPM pool taşınıyor..."
@@ -4761,8 +5563,11 @@ _domain_rate_limit() {
     _domain_write_vhost "$domain" "$php_version" "$profile" "$mode"
 
     if nginx -t 2>/dev/null; then
+        if ! write_meta "$domain" "RATE_PROFILE" "$profile"; then
+            mv "$backup" "$conf"
+            error "Meta yazılamadı (alan dizini kök-yalnız değil olabilir) — vhost geri alındı. Profil değişmedi."
+        fi
         rm -f "$backup"
-        write_meta "$domain" "RATE_PROFILE" "$profile"
         systemctl reload nginx
         log_action "domain rate-limit ${domain} → ${profile}"
         success "Rate-limit profili güncellendi: ${domain} → ${profile}"
@@ -4945,16 +5750,25 @@ _domain_ci4_has_command() {
 #           (_domain_ci4_has_command) — komut release'de yoksa unit
 #           crash-loop'a girerdi, o yüzden varsayılan ci4 davranışı DEĞİŞMEZ.
 #   boş   → eski davranış: ci4 için worker YOK (genel CI4'ün kuyruğu yok).
+# 4. argüman (opsiyonel) "custom": ci4 için .srvctl-meta WORKER_COMMAND
+# ('srvctl domain worker <d> command' ile beyan edilen); varyanttan ÖNCE gelir ve
+# okuma anında DA doğrulanır — bozuk/oynanmış değer fail-closed.
 _domain_worker_cmd() {
-    local framework="$1" php_bin="$2" variant="${3:-}"
+    local framework="$1" php_bin="$2" variant="${3:-}" custom="${4:-}"
     case "$framework" in
         laravel) echo "${php_bin} artisan queue:work --sleep=3 --tries=3" ;;
         symfony) echo "${php_bin} bin/console messenger:consume async" ;;
         ci4)
-            if [[ "$variant" == "ci4ms" ]]; then
+            if [[ -n "$custom" ]]; then
+                if ! validate_worker_command "$custom"; then
+                    warn "Geçersiz worker komutu (.srvctl-meta WORKER_COMMAND) — REDDEDİLDİ (fail-closed); düzeltin ya da 'srvctl domain worker <domain> command --clear'"
+                    return 1
+                fi
+                echo "${php_bin} ${custom}"
+            elif [[ "$variant" == "ci4ms" ]]; then
                 echo "${php_bin} spark ci4ms:worker"
             else
-                warn "Framework 'ci4' için varsayılan worker komutu tanımlı değil (release'de 'ci4ms:worker' komutu bulunamadı; yalnız laravel/symfony ve ci4ms destekleniyor)"
+                warn "Framework 'ci4' için varsayılan worker komutu tanımlı değil (release'de 'ci4ms:worker' komutu bulunamadı; yalnız laravel/symfony ve ci4ms destekleniyor) — özel komutu 'srvctl domain worker <domain> command \"spark <komut-adı> [--bayrak ...]\"' ile beyan edin"
                 return 1
             fi
             ;;
@@ -5012,11 +5826,18 @@ _domain_render_worker_unit() {
     local sname web_user php_bin framework
     read -r sname web_user php_bin framework <<< "$ctx"
 
-    local variant=""
-    if [[ "$framework" == "ci4" ]] && _domain_ci4_has_command "$domain" "ci4ms:worker"; then
-        variant="ci4ms"
+    # ci4: beyan edilen komut (meta) varsa o; yoksa release'de statik bulunan ci4ms:worker.
+    # Beyan edilen uzun ömürlü daemon temiz çıkışta da yeniden başlar; diğerleri 'on-failure'.
+    local variant="" custom="" restart_policy="on-failure"
+    if [[ "$framework" == "ci4" ]]; then
+        if _domain_worker_command_declared "$domain"; then
+            custom=$(_domain_read_worker_command "$domain") || return 1
+            restart_policy="always"
+        elif _domain_ci4_has_command "$domain" "ci4ms:worker"; then
+            variant="ci4ms"
+        fi
     fi
-    local app_cmd; app_cmd=$(_domain_worker_cmd "$framework" "$php_bin" "$variant") || return 1
+    local app_cmd; app_cmd=$(_domain_worker_cmd "$framework" "$php_bin" "$variant" "$custom") || return 1
 
     local sysd_dir="${SRVCTL_SYSTEMD_DIR:-/etc/systemd/system}"
     mkdir -p "$sysd_dir"
@@ -5034,6 +5855,7 @@ _domain_render_worker_unit() {
         "WORKING_DIR=$(_domain_working_dir "$domain")" \
         "DOMAIN_ROOT=${WEB_ROOT}/${domain}" \
         "WORKER_CMD=${app_cmd}" \
+        "RESTART_POLICY=${restart_policy}" \
         > "$unit_file"
     _domain_assert_no_leftover_tokens "$unit_file"
     systemctl daemon-reload 2>/dev/null || true
@@ -5075,8 +5897,80 @@ _domain_render_scheduler_unit() {
     return 0
 }
 
+# .srvctl-meta'da dolu bir WORKER_COMMAND beyanı var mı (yalnız varlık; değer kullanılmaz).
+# Sahiplik kapısı beyan okunurken _domain_read_worker_command'da uygulanır; beyan yoksa
+# kapı gerekmez (hardened olmayan alanda ci4ms statik worker bugünkü gibi çalışır).
+_domain_worker_command_declared() {
+    local WORKER_COMMAND=""
+    read_kv_file "${WEB_ROOT}/${1}/.srvctl-meta" WORKER_COMMAND
+    [[ -n "$WORKER_COMMAND" ]]
+}
+
+# Domain'in CI4 özel worker komutunu (.srvctl-meta WORKER_COMMAND) HAM okur;
+# beyan yoksa boş basar. Komut systemd ExecStart= satırına girdiğinden sahiplik
+# kapısı hardened olsun olmasın KATIDIR (_require_owned_or_warn'ın hardened-değil
+# → yalnız uyarı yolu YOK): alan dizini ve meta kök sahipli, grup/diğer yazılamaz,
+# sembolik bağ değil olmalı; yoksa error. Dizin de denetlenir çünkü dizin sahibi
+# dosyayı silip yerine kendi dosyasını ya da (sarkan) sembolik bağ koyabilir.
+# Değeri BURADA doğrulamaz: okuma anı doğrulaması _domain_worker_cmd'de.
+_domain_read_worker_command() {
+    local domain="$1"
+    local base="${WEB_ROOT}/${domain}"
+    local meta_file="${base}/.srvctl-meta"
+    local WORKER_COMMAND=""
+    assert_root_owned_path "$base" \
+        || error "Güvenlik: ${base} root-owned değil (tamper). WORKER_COMMAND okuma/yazma reddedildi — 'srvctl security harden-fs ${domain} --apply' gerekir."
+    if [[ -e "$meta_file" || -L "$meta_file" ]]; then
+        assert_root_owned_path "$meta_file" \
+            || error "Güvenlik: ${meta_file} root-owned değil (tamper). Okuma reddedildi."
+        read_kv_file "$meta_file" WORKER_COMMAND
+    fi
+    printf '%s\n' "$WORKER_COMMAND"
+}
+
+# domain worker <domain> command "spark <komut-adı> [--bayrak[=değer] ...]" | --show | --clear
+# Yalnız .srvctl-meta'ya yazar/okur; çalışan servisi ETKİLEMEZ (birim, 'worker
+# enable/start' sırasında yeniden render edilir).
+_domain_worker_command() {
+    local domain="$1" arg="${2:-}"
+    [[ $# -le 2 && -n "$arg" ]] \
+        || error "Kullanım: srvctl domain worker ${domain} command \"spark <komut-adı> [--bayrak[=değer] ...]\" | --show | --clear (komutu TEK argüman olarak tırnaklayın)"
+
+    # Her kipte önce sahiplik kapısı: tamper'da ne okuma ne yazma yapılır.
+    local current
+    current=$(_domain_read_worker_command "$domain") || return 1
+    case "$arg" in
+        --show)
+            if [[ -z "$current" ]]; then
+                info "Özel worker komutu beyan edilmemiş: ${domain}"
+            elif validate_worker_command "$current"; then
+                info "Worker komutu (${domain}): ${current}"
+            else
+                warn "GEÇERSİZ worker komutu (${domain}) — render'da reddedilir (fail-closed); düzeltin ya da --clear"
+                return 1
+            fi
+            ;;
+        --clear)
+            write_meta "$domain" "WORKER_COMMAND" ""
+            log_action "domain worker command ${domain} → (temizlendi)"
+            success "Özel worker komutu TEMİZLENDİ: ${domain}"
+            ;;
+        *)
+            validate_worker_command "$arg" \
+                || error "Geçersiz worker komutu. İzin verilen biçim: spark <komut-adı> [--bayrak[=değer] ...] — komut adı ^[a-z][a-z0-9:_-]{0,63}\$, bayrak ^--[a-z][a-z0-9-]{0,31}(=[A-Za-z0-9._:-]{1,64})?\$, en çok 4 bayrak; boşluk-içi değer, tırnak, \$, %, kabuk karakteri ve yol YASAK"
+            [[ "$(_domain_read_framework "$domain")" == "ci4" ]] \
+                || error "Özel worker komutu yalnız framework=ci4 domain'ler içindir (laravel/symfony varsayılan komutu kullanır)"
+            write_meta "$domain" "WORKER_COMMAND" "$arg"
+            log_action "domain worker command ${domain} → ${arg}"
+            success "Worker komutu kaydedildi: ${domain} → ${arg}"
+            info "Birim 'srvctl domain worker ${domain} enable' ile (çalışıyorsa 'stop' + 'start') yeniden render edilir; bu komut servisi ETKİLEMEZ."
+            ;;
+    esac
+}
+
 # ═══════════════════════════════════════════════
 #  domain worker <domain> <start|stop|status|enable|disable> [instance]
+#  domain worker <domain> command "spark ..." | --show | --clear   (yalnız ci4)
 #  instance: aynı domain için birden fazla worker'ı (ör. farklı kuyruklar)
 #  paralel çalıştırmak için systemd template-unit instance adı (varsayılan:
 #  'default'). Yalnız güvenli tanımlayıcı karakterleri kabul edilir (unit adı
@@ -5084,8 +5978,12 @@ _domain_render_scheduler_unit() {
 # ═══════════════════════════════════════════════
 _domain_worker() {
     local domain="${1:-}" action="${2:-status}" instance="${3:-default}"
-    [[ -z "$domain" ]] && error "Kullanım: srvctl domain worker <domain> <start|stop|status|enable|disable> [instance]"
+    [[ -z "$domain" ]] && error "Kullanım: srvctl domain worker <domain> <start|stop|status|enable|disable> [instance] | command <\"spark ...\"|--show|--clear>"
     domain_exists "$domain" || error "Domain bulunamadı: ${domain}"
+    if [[ "$action" == "command" ]]; then
+        _domain_worker_command "$domain" "${@:3}"
+        return
+    fi
     assert_safe_ident "$instance" || error "Geçersiz worker instance adı: ${instance}"
 
     local sname; sname=$(safe_name "$domain")
@@ -5130,7 +6028,7 @@ _domain_worker() {
                 || info "Worker unit bulunamadı/aktif değil: ${unit_glob}"
             ;;
         *)
-            error "Bilinmeyen eylem: ${action}. Kullanım: srvctl domain worker <domain> <start|stop|status|enable|disable> [instance]"
+            error "Bilinmeyen eylem: ${action}. Kullanım: srvctl domain worker <domain> <start|stop|status|enable|disable> [instance] | command <\"spark ...\"|--show|--clear>"
             ;;
     esac
 }

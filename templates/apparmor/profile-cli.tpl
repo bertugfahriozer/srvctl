@@ -444,6 +444,10 @@ profile srvctl-{{SAFE_NAME}}-cli flags=(attach_disconnected) {
   {{WEB_ROOT}}/{{DOMAIN}}/tmp/** rwk,
   {{WEB_ROOT}}/{{DOMAIN}}/sessions/** rwk,
 
+  # Pano WebSocket soketi: tek dosya, glob YOK; FPM profilinde yok (kilit: tests/test_apparmor_ws_socket.sh).
+  # 'shared/ws' dizinini srvctl YARATMAZ (operatör yaratır: web_<sname>:web_<sname> 0750); mevcut domainde 'srvctl domain repair' ister.
+  {{WEB_ROOT}}/{{DOMAIN}}/shared/ws/board.sock rw,
+
   # ─── Sistem Dosyaları (salt okuma) ───
   /etc/php/** r,
   /usr/lib/php/** mr,

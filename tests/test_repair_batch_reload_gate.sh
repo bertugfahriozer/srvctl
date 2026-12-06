@@ -25,6 +25,10 @@ nginx() { echo "NGINX $*" >> "$EV"; return "$NGINX_T_RC"; }
 systemctl() { echo "SYSTEMCTL $*" >> "$EV"; [[ "${1:-}" == "reload" && "${2:-}" == "nginx" ]] && return "$RELOAD_RC"; return 0; }
 source "${REPO_ROOT}/lib/domain.sh"
 FM_WRITES=1
+repair_log_isolate
+_chroot_bootid_ensure() { return 0; }
+_redis_listener_trusted() { return 0; }
+REDIS_REQUIRE_DEFAULT_OFF=false
 _domain_load_conf_lib() { return 0; }
 _domain_repair_fm_step() { if (( FM_WRITES )) && [[ -n "${_DOMAIN_REPAIR_FM_PENDING:-}" ]]; then printf '%s\n' "$1" >> "$_DOMAIN_REPAIR_FM_PENDING"; fi; return 0; }
 _domain_activate_fpm_unit() { return 0; }

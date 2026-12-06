@@ -17,11 +17,15 @@ source "${REPO_ROOT}/lib/domain.sh"
 log_action() { :; }
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 set +e
+WEB_ROOT="${T}/www"; export WEB_ROOT; mkdir -p "${WEB_ROOT}/kaynak.com"
 
 echo "── A: clone → _domain_add bayrak=1 ile çağrılır ──"
 domain_exists()  { [[ "$1" == "kaynak.com" ]]; }
 _derive_php()    { echo "8.3"; }
 _domain_clone_conf_scan() { return 0; }
+_domain_clone_src_secrets() { return 0; }
+_domain_clone_src_secret_scan() { return 0; }
+read_credentials() { DB_USER=u; DB_PASS=p; }
 header() { :; }; step() { :; }
 _domain_add() { echo "ADD_CALLED args=$* QS=${_DOMAIN_ADD_QUIET_SECRETS-UNSET}"; exit 0; }
 out=$( _domain_clone kaynak.com hedef.com 2>&1 )

@@ -36,6 +36,9 @@ source "${REPO_ROOT}/tests/lib.sh"
 source "${REPO_ROOT}/lib/core.sh"
 log_action() { :; }
 source "${REPO_ROOT}/lib/deploy.sh"
+# _deploy_link_shared bootstrap kopyasını web kullanıcısıyla yapar: kök/runuser yok, taklit
+id() { return 0; }
+runuser() { shift 3; "$@"; }
 
 if ! declare -F _deploy_link_shared >/dev/null 2>&1 \
     || ! declare -F _deploy_symfony_detect_poisoned_shared_var >/dev/null 2>&1; then
@@ -83,8 +86,8 @@ echo "release1 oturum verisi" > "${rel1}/var/sessions/sess_abc"
 # release1'in KENDİ (build zamanı üretilen, mutlak yol gömen) cache'i:
 printf '<?php // kernel.project_dir = %s\n' "$rel1" > "${rel1}/var/cache/prod/App_KernelProdContainer.php"
 
-assert_ok _deploy_link_shared "$rel1" "$shared_dir" "var/log" "var-log"
-assert_ok _deploy_link_shared "$rel1" "$shared_dir" "var/sessions" "var-sessions"
+assert_ok _deploy_link_shared "$rel1" "$shared_dir" "var/log" "var-log" web_x
+assert_ok _deploy_link_shared "$rel1" "$shared_dir" "var/sessions" "var-sessions" web_x
 # var/cache HİÇ bağlanmıyor (shared_pairs'te YOK) — release1'in cache'i
 # olduğu gibi KENDİ dizininde kalır, hiçbir yere "bootstrap edilmez".
 
@@ -98,8 +101,8 @@ mkdir -p "${rel2}/var/sessions" "${rel2}/var/cache/prod"
 # release2'nin var/log'u HENÜZ yok (ilk kez bootstrap edilecek) — ama
 # shared/var-log ZATEN release1'den kalma içerik barındırıyor (paylaşılan
 # dizin release1 silinse BİLE YAŞAMAYA devam eder, bu KASITLI/istenen).
-assert_ok _deploy_link_shared "$rel2" "$shared_dir" "var/log" "var-log"
-assert_ok _deploy_link_shared "$rel2" "$shared_dir" "var/sessions" "var-sessions"
+assert_ok _deploy_link_shared "$rel2" "$shared_dir" "var/log" "var-log" web_x
+assert_ok _deploy_link_shared "$rel2" "$shared_dir" "var/sessions" "var-sessions" web_x
 
 assert_eq "$(cat "${rel2}/var/log/prod.log" 2>/dev/null)" "release1 log satırı" \
     "var/log PAYLAŞILDIĞI için release1'in log tarihçesi release2'de GÖRÜNÜYOR (istenen süreklilik)"
@@ -124,13 +127,13 @@ lrel1="${lbase}/releases/20260731_100000_aaaaaa"
 mkdir -p "${lrel1}/storage/app" "${lrel1}/bootstrap/cache"
 echo "laravel storage verisi" > "${lrel1}/storage/app/dosya.txt"
 printf '<?php return array(); // storage_path baked: %s\n' "$lrel1" > "${lrel1}/bootstrap/cache/config.php"
-assert_ok _deploy_link_shared "$lrel1" "$lshared" "storage" "storage"
+assert_ok _deploy_link_shared "$lrel1" "$lshared" "storage" "storage" web_x
 # bootstrap/cache shared_pairs'te YOK — bağlanmıyor, release1'e ÖZGÜ kalıyor.
 rm -rf -- "$lrel1"
 
 lrel2="${lbase}/releases/20260731_110000_bbbbbb"
 mkdir -p "${lrel2}/bootstrap/cache"
-assert_ok _deploy_link_shared "$lrel2" "$lshared" "storage" "storage"
+assert_ok _deploy_link_shared "$lrel2" "$lshared" "storage" "storage" web_x
 assert_eq "$(cat "${lrel2}/storage/app/dosya.txt" 2>/dev/null)" "laravel storage verisi" \
     "Laravel storage PAYLAŞILDIĞI için release1'in verisi release2'de GÖRÜNÜYOR (istenen)"
 printf '<?php return array(); // storage_path baked: %s\n' "$lrel2" > "${lrel2}/bootstrap/cache/config.php"
@@ -145,7 +148,7 @@ shared2="${base2}/shared"
 mkdir -p "${shared2}/var/cache/prod"
 printf '<?php // %s/releases/20260701_000000_deadbeef/src/Entity\n' "$base2" > "${shared2}/var/cache/prod/App_KernelProdContainer.php.meta"
 content_before=$(cat "${shared2}/var/cache/prod/App_KernelProdContainer.php.meta")
-out_poisoned=$(_deploy_symfony_detect_poisoned_shared_var "$shared2" 2>&1)
+out_poisoned=$(_deploy_symfony_detect_poisoned_shared_var "$shared2" web_x 2>&1)
 assert_contains "$out_poisoned" "shared/var/cache" \
     "zehirli shared/var/cache TESPİT EDİLDİ ve raporlandı"
 assert_contains "$out_poisoned" "OTOMATİK SİLMEZ" \
@@ -158,15 +161,15 @@ assert_eq "$([[ -d "${shared2}/var/cache" ]] && echo var || echo yok)" "var" \
 base3="${WEB_ROOT}/clean.example.com"
 shared3="${base3}/shared"
 mkdir -p "$shared3"
-assert_ok _deploy_symfony_detect_poisoned_shared_var "$shared3"
-out_clean=$(_deploy_symfony_detect_poisoned_shared_var "$shared3" 2>&1)
+assert_ok _deploy_symfony_detect_poisoned_shared_var "$shared3" web_x
+out_clean=$(_deploy_symfony_detect_poisoned_shared_var "$shared3" web_x 2>&1)
 assert_eq "$out_clean" "" "shared/var/cache hiç yoksa HİÇBİR uyarı üretilmez"
 
 base4="${WEB_ROOT}/emptycache.example.com"
 shared4="${base4}/shared"
 mkdir -p "${shared4}/var/cache/prod"
 echo "zararsiz icerik, hicbir ozel yol gecmiyor" > "${shared4}/var/cache/prod/normal.txt"
-out_emptycache=$(_deploy_symfony_detect_poisoned_shared_var "$shared4" 2>&1)
+out_emptycache=$(_deploy_symfony_detect_poisoned_shared_var "$shared4" web_x 2>&1)
 assert_eq "$out_emptycache" "" \
     "shared/var/cache VAR ama içinde 'releases/' geçen bir şey YOKSA uyarı üretilmez (yanlış pozitif yok)"
 

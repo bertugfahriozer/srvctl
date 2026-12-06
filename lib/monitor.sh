@@ -148,8 +148,9 @@ _monitor_domains() {
 
         # Aktif bağlantılar (bu domain'e)
         local conn_count=0
-        if [[ -f "${dir}logs/access.log" ]]; then
-            conn_count=$(tail -100 "${dir}logs/access.log" 2>/dev/null | \
+        local access_log="${SRVCTL_DOMAIN_LOG_ROOT}/${domain}/access.log"
+        if [[ -f "$access_log" ]]; then
+            conn_count=$(tail -100 "$access_log" 2>/dev/null | \
                 awk -v t="$(date -d '1 minute ago' '+%d/%b/%Y:%H:%M' 2>/dev/null)" '$0 ~ t' | wc -l)
         fi
 
@@ -413,8 +414,18 @@ _monitor_traffic() {
     [[ -z "$domain" ]] && error "Kullanım: srvctl monitor traffic <domain>"
     domain_exists "$domain" || error "Domain bulunamadı: ${domain}"
 
-    local log_file="${WEB_ROOT}/${domain}/logs/access.log"
+    local log_file="${SRVCTL_DOMAIN_LOG_ROOT}/${domain}/access.log"
+    if [[ -L "${SRVCTL_DOMAIN_LOG_ROOT}/${domain}" || -L "$log_file" ]]; then
+        security_error "monitor traffic REDDEDİLDİ (${domain}): günlük dizini ya da access.log sembolik bağ — okunmadı"
+    fi
     [[ ! -f "$log_file" ]] && error "Access log bulunamadı: ${log_file}"
+
+    # Dizin kök-yalnız (root:web kullanıcısı 750) ama savunma derinliği: dosyayı kök değil WEB KULLANICISI okur, kök yalnız kendi geçici kopyasını işler.
+    local web_log
+    web_log=$(mktemp) || error "Geçici dosya oluşturulamadı"
+    runuser -u "web_$(safe_name "$domain")" -- cat -- "$log_file" > "$web_log" \
+        || { rm -f -- "$web_log"; error "Access log web kullanıcısı olarak okunamadı: ${log_file}"; }
+    log_file="$web_log"
 
     if command -v goaccess &>/dev/null; then
         goaccess "$log_file" \
@@ -445,6 +456,7 @@ _monitor_traffic() {
         echo "  HTTP durum kodları:"
         awk '{print $9}' "$log_file" 2>/dev/null | sort | uniq -c | sort -rn | head -10
     fi
+    rm -f -- "$web_log"
 }
 
 # ─── Progress Bar ───

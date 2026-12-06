@@ -11,7 +11,8 @@ out="$(render_template "${SRVCTL_TEMPLATES}/php-fpm/fpm-global.conf.tpl" \
 assert_contains "$out" "[global]"                                  "global bölümü"
 assert_contains "$out" "pid = /run/srvctl/fpm-example_com.pid"     "per-domain pid"
 assert_contains "$out" "daemonize = no"                            "daemonize no"
-assert_contains "$out" "/var/www/example.com/logs/php-fpm-master.log" "master error_log"
+assert_contains "$out" "error_log = /var/log/srvctl/example.com/php-fpm-master.log" "master error_log kiracı ağacının dışında"
+assert_not_contains "$out" "/var/www/" "kiracı ağacı yolu yok"
 assert_not_contains "$out" "{{"                                    "leftover token yok"
 
 rm -rf "$WEB_ROOT"

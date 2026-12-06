@@ -44,7 +44,7 @@
 # ÜRETİCİ/TÜKETİCİ DRİFT DEDEKTÖRÜ (test_apparmor_shared_dirs.sh İLE AYNI
 # DESEN): '_apply_chroot_php_deps'in TEK TAM SABİT (literal, ldd/php -i
 # çıktısına bağlı OLMAYAN) kopya hedefi — NSS/resolv modülleri için
-# 'mkdir -p "${base}/lib/x86_64-linux-gnu"' — koddan çıkarılır ve profil
+# 'for nss in /lib/x86_64-linux-gnu/libnss_* ...' döngüsü — koddan çıkarılır ve profil
 # dosyalarındaki karşılığıyla karşılaştırılır. Biri ileride bu hardcoded
 # yolu değiştirirse (ör. farklı bir mimari/dizin şemasına geçilirse) bu
 # test, AppArmor kurallarının da güncellenmesi GEREKTİĞİNİ görünür kılar.
@@ -74,19 +74,21 @@ _aa_chroot_lib_rule_perm() {
 }
 
 # ─── ÜRETİCİ tarayıcı: lib/domain.sh METNİNDEN '_apply_chroot_php_deps'in
-#     TEK TAM SABİT kopya hedefini çıkarır — 'libnss_*' kopyalayan 'cp -u'
-#     satırının HEDEF (ikinci) argümanı, '${base}' öneki atılmış hali. Bu
+#     TEK TAM SABİT kopya hedefini çıkarır — 'libnss_*' dosyalarını tek tek
+#     _chroot_copy_in'e veren 'for nss in <dizin>/libnss_*' döngüsünün dizini. Bu
 #     satır mimariye/arch-string'e göre DEĞİL, 'libnss_' ADINA göre
 #     seçildiğinden mimari değişse (ör. x86_64 -> aarch64) BİLE doğru
 #     satırı bulur (drift'i YAKALAR, körleşmez). Girdi METİN'dir
 #     (fixture'larla da test edilebilir). ───
+# shellcheck disable=SC2016
 _domain_chroot_nss_hardcoded_target() {
     local text="$1"
     printf '%s\n' "$text" \
         | awk '/^_apply_chroot_php_deps\(\) \{/,/^\}/' \
-        | grep -oE 'cp -u [^"]*libnss_\* "\$\{base\}[^"]+"' \
+        | grep -oE 'for nss in /[^ ]*/libnss_\*' \
         | head -1 \
-        | grep -oE '"\$\{base\}[^"]+"' \
+        | grep -oE '/[^ ]*/libnss_' \
+        | while IFS= read -r p; do printf '"${base}%s"\n' "${p%/libnss_}"; done \
         | sed -E 's/^"\$\{base\}//; s/\/?"$//'
 }
 
@@ -151,8 +153,9 @@ assert_not_contains "$perm_ok" "x" "kontrol grubu: 'mr' kuralında yürütme izn
 fixture_producer='
 _apply_chroot_php_deps() {
     local base="$1" php_ver="$2"
-    mkdir -p "${base}/lib/x86_64-linux-gnu"
-    cp -u /lib/x86_64-linux-gnu/libnss_* "${base}/lib/x86_64-linux-gnu/" 2>/dev/null || true
+    for nss in /lib/x86_64-linux-gnu/libnss_* /lib/x86_64-linux-gnu/libresolv*; do
+        _chroot_copy_in "$base" "$nss"
+    done
 }
 '
 producer_out="$(_domain_chroot_nss_hardcoded_target "$fixture_producer")"
@@ -164,8 +167,9 @@ assert_eq "$producer_out" "/lib/x86_64-linux-gnu" \
 fixture_producer_drifted='
 _apply_chroot_php_deps() {
     local base="$1" php_ver="$2"
-    mkdir -p "${base}/lib/aarch64-linux-gnu"
-    cp -u /lib/aarch64-linux-gnu/libnss_* "${base}/lib/aarch64-linux-gnu/" 2>/dev/null || true
+    for nss in /lib/aarch64-linux-gnu/libnss_* /lib/aarch64-linux-gnu/libresolv*; do
+        _chroot_copy_in "$base" "$nss"
+    done
 }
 '
 producer_drifted="$(_domain_chroot_nss_hardcoded_target "$fixture_producer_drifted")"

@@ -133,5 +133,20 @@ rm -rf "$real_target"
 assert_ok _domain_purge_resources ""
 assert_eq "$(cat "$systemctl_log")" "" "boş domain argümanında systemctl HİÇ çağrılmadı (erken dönüş)"
 
+# ═══════════════════════════════════════════════════════════════
+# boot_id bağı çözülemezse alan dizini SİLİNMEZ (bağ üzerinden rm -rf yok);
+# çözülürse silinir.
+# ═══════════════════════════════════════════════════════════════
+d3="bootidfail.com"
+mkdir -p "${WEB_ROOT}/${d3}/public_html"
+: > "${WEB_ROOT}/${d3}/public_html/index.php"
+_chroot_bootid_umount() { return 1; }
+_domain_purge_resources "$d3" "8.3" "0" "0" >/dev/null 2>&1
+assert_eq "$(ex "${WEB_ROOT}/${d3}/public_html/index.php")" var "release başarısız: alan dizini SİLİNMEDİ"
+
+_chroot_bootid_umount() { return 0; }
+_domain_purge_resources "$d3" "8.3" "0" "0" >/dev/null 2>&1
+assert_eq "$(ex "${WEB_ROOT}/${d3}")" yok "release başarılı: alan dizini silindi"
+
 rm -rf "$WEB_ROOT" "$SRVCTL_SYSTEMD_DIR" "$SRVCTL_FPM_DIR" "$SRVCTL_STATE_DIR"
 test_summary
