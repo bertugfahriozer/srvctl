@@ -5,6 +5,7 @@
 #    srvctl domain origin-lock <alan> on|off|status [--dry]
 #    srvctl tls-default on|off|status [--dry]
 #    srvctl domain fm-up <alan> on|off|status [--host=up.<alan>] [--origin=https://<alan>] [--adopt-cert] [--dry] [--purge-cert]
+#    srvctl domain ws-proxy <alan> on|off|status [--dry]
 #
 #  Kaynak: up-mimari (tasarım A) + up-guvenlik (K1, K3-K11, K13). Üretilen dosyalar:
 #    conf.d/srvctl-cf-origin-geo.conf        (trusted.sh üretir; $srvctl_via_cf)
@@ -12,6 +13,7 @@
 #                                                  sunucu-düzeyi rewrite/if/return kuralı kilidi DELEMEZ; root:755 dizin)
 #    conf.d/00-srvctl-tls-default.conf       (tls-default)
 #    conf.d/srvctl-fmup-<safe>.conf          (fm-up; templates/nginx/fm-up-server.conf.tpl)
+#    edge.d/<safe>/30-srvctl-ws-board.conf   (ws-proxy; templates/nginx/ws-board.conf.tpl) + conf.d/srvctl-ws.conf (ortak; ws-http.conf.tpl)
 #  KÖKEN KAYDI: ${SRVCTL_STATE_DIR}/_edge/<safe>.edge (alan başına) ve GLOBAL.edge (tls-default); root:0700 dizin, 0600 dosya,
 #  her satır "<tür> <sha256> <yol> [ek]". nginx-audit yalnız kayıtla EŞLEŞEN üretilmiş dosyayı tanır (_edge_is_generated);
 #  kayıtsız/değiştirilmiş '05-srvctl-origin-lock.conf' sıradan kullanıcı dosyası gibi izin listesinden geçirilir.
@@ -30,6 +32,8 @@ if ! declare -F _trusted_self_ips >/dev/null 2>&1; then
 fi
 
 _EDGE_ORIGIN_LOCK_FILE="05-srvctl-origin-lock.conf"
+_EDGE_WS_BOARD_FILE="30-srvctl-ws-board.conf"
+_EDGE_WS_HTTP_FILE="srvctl-ws.conf"
 
 _edge_conf_d()        { printf '%s' "${SRVCTL_NGINX_CONF_D:-/etc/nginx/conf.d}"; }
 _edge_geo_conf()      { printf '%s' "${NGINX_CF_GEO_CONF:-$(_edge_conf_d)/srvctl-cf-origin-geo.conf}"; }
@@ -131,12 +135,18 @@ _edge_rec_gc() {
 }
 
 # Üretilmiş mi? ($1 sname, $2 yol): kayıtlı özetle eşleşen, root sahipli, normal, nlink 1, g/o yazma yok.
-# nginx-audit'in 05-srvctl-origin-lock.conf'u "kullanıcı dosyası" saymaması için (domconf kancası). PREDİKAT: 0 = üretilmiş.
+# nginx-audit'in 05-srvctl-origin-lock.conf'u "kullanıcı dosyası" saymaması için (domconf kancası). Ad → kayıt türü:
+# 05-srvctl-origin-lock.conf → origin-lock, 30-srvctl-ws-board.conf → ws-board, srvctl-ws.conf → ws-http (scope GLOBAL). PREDİKAT: 0 = üretilmiş.
 _edge_is_generated() {
-    local sname="$1" path="$2" base h
+    local sname="$1" path="$2" base h kind
     base="${path##*/}"
-    [[ "$base" == "$_EDGE_ORIGIN_LOCK_FILE" ]] || return 1
-    _edge_rec_get "$sname" origin-lock || return 1
+    case "$base" in
+        "$_EDGE_ORIGIN_LOCK_FILE") kind="origin-lock" ;;
+        "$_EDGE_WS_BOARD_FILE")    kind="ws-board" ;;
+        "$_EDGE_WS_HTTP_FILE")     kind="ws-http" ;;
+        *) return 1 ;;
+    esac
+    _edge_rec_get "$sname" "$kind" || return 1
     [[ "$_ER_PATH" == "$path" ]] || return 1
     _fmprov_file_meta_ok "$path" || return 1
     h=$(_domconf_sha256_file "$path") || return 1
@@ -1027,6 +1037,353 @@ _edge_fmup_cmd() {
     return 0
 }
 
+# ═══════════════════════════════════════════════════════════════
+#  WS-PROXY — pano WebSocket'i (/ws/board) nginx → <alan>/shared/ws/board.sock
+#  Soket yolu alan adından TÜRETİLİR (komut satırından/kiracıdan değer alınmaz). Kiracı yolunda (shared/ws) kök YALNIZ okur
+#  (lstat); orada mkdir/chown/chmod/rm yapmaz. Ret koşulları kilitten ÖNCE, salt-okur (_edge_ws_on_gates); yazım yalnız 'on'.
+# ═══════════════════════════════════════════════════════════════
+_edge_ws_file()      { printf '%s/%s' "$(_edge_lock_dir "$1")" "$_EDGE_WS_BOARD_FILE"; }   # $1 sname
+_edge_ws_http_file() { printf '%s/%s' "$(_edge_conf_d)" "$_EDGE_WS_HTTP_FILE"; }
+_edge_ws_sock()      { printf '%s/%s/shared/ws/board.sock' "$WEB_ROOT" "$1"; }            # $1 domain
+
+# domain.sh (çerçeve/worker beyanı) ve security.sh (_audit_* ilkelleri) talep üzerine yüklenir (iki yönlü source guard'lıdır).
+_edge_load_domain_lib() {
+    declare -F _domain_read_framework >/dev/null 2>&1 && return 0
+    [[ -f "${SRVCTL_ROOT}/lib/domain.sh" ]] || return 1
+    # shellcheck disable=SC1091
+    source "${SRVCTL_ROOT}/lib/domain.sh" || return 1
+}
+_edge_load_security_lib() {
+    declare -F _audit_domain_active_worker_units >/dev/null 2>&1 && return 0
+    [[ -f "${SRVCTL_ROOT}/lib/security.sh" ]] || return 1
+    # shellcheck disable=SC1091
+    source "${SRVCTL_ROOT}/lib/security.sh" || return 1
+}
+
+_edge_ws_indent() { local l; while IFS= read -r l; do printf '      %s\n' "$l"; done <<< "$1"; }
+
+# Türetilen soket yolu BoardSocket sözleşmesine uyar (güvenli karakter, '..' yok, 100 bayttan kısa). PREDİKAT. $1 domain
+_edge_ws_sock_valid() {
+    local s re='^/[A-Za-z0-9._/-]+/shared/ws/board\.sock$'
+    s=$(_edge_ws_sock "$1")
+    [[ "$s" =~ $re && "$s" != *..* && ${#s} -lt 100 ]]
+}
+
+_edge_ws_board_render() {   # $1 domain → stdout; rc 1 yol uygunsuz/şablon, 2 kalan jeton
+    local out
+    _edge_ws_sock_valid "$1" || return 1
+    out=$(render_template "$(_domconf_fm_tpl_dir)/ws-board.conf.tpl" \
+        "WS_SOCKET=$(_edge_ws_sock "$1")" "LOG_DIR=${SRVCTL_DOMAIN_LOG_ROOT}/${1}") || return 1
+    [[ "$out" != *'{{'* ]] || return 2
+    printf '%s' "$out"
+}
+_edge_ws_http_render() { render_template "$(_domconf_fm_tpl_dir)/ws-http.conf.tpl"; }
+
+# Alanın hız profilinde bağlantı/IP sınırı >= 20 (konum düzeyi limit_conn 20, sunucu düzeyini EZER). PREDİKAT. $1 domain
+_edge_ws_conn_ok() {
+    local domain="$1" RATE_PROFILE="" RL_CONN=""
+    read_meta "$domain"
+    rate_profile_load "${RATE_PROFILE:-standard}" || true
+    [[ "$RL_CONN" =~ ^[0-9]+$ ]] && (( RL_CONN >= 20 ))
+}
+
+# Kök günlük dizini kök-yalnız VE vhost 443 bloğunun sunucu-düzeyi access_log'u o dizindeki access.log. Konum düzeyi günlük
+# aynı dosyaya yazar; dizin kiracı yazabilir/sembolik bağ olsaydı kök onun seçtiği dosyaya yazardı.
+_EWS_N=0; _EWS_443=(); _EWS_AL=()
+_edge_ws_vhost_cb() {
+    local kind="$1" name="${3:-}" a
+    if [[ "$kind" == "open" && "$name" == "server" && ${#_NGX_STACK[@]} -eq 0 ]]; then
+        _EWS_N=$((_EWS_N + 1)); _EWS_443[_EWS_N]=0; _EWS_AL[_EWS_N]=""
+    elif [[ "$kind" == "stmt" && ${#_NGX_STACK[@]} -eq 1 && "${_NGX_STACK[0]}" == "server" ]]; then
+        shift 3
+        case "$name" in
+            listen) for a in "$@"; do if [[ "$a" =~ (^|:)443$ ]]; then _EWS_443[_EWS_N]=1; fi; done ;;
+            access_log) if [[ -z "${_EWS_AL[_EWS_N]}" ]]; then _EWS_AL[_EWS_N]="${1:-}"; fi ;;
+        esac
+    fi
+    return 0
+}
+_edge_ws_log_check() {   # $1 domain; PREDİKAT, neden _EDGE_WHY
+    local domain="$1" ld vhost want i seen=0 rc=0
+    ld="${SRVCTL_DOMAIN_LOG_ROOT}/${domain}"; want="${ld}/access.log"
+    vhost="${SITES_AVAILABLE:-/etc/nginx/sites-available}/${domain}.conf"
+    if ! _dir_root_only "$ld"; then
+        _EDGE_WHY="günlük dizini ${ld} kök-yalnız değil (sembolik bağ, kiracı yazabilir ya da yok) — 'srvctl domain repair ${domain}'"; return 1
+    fi
+    _EWS_N=0; _EWS_443=(); _EWS_AL=()
+    _domconf_nginx_parse "$vhost" _edge_ws_vhost_cb || rc=$?
+    if (( rc != 0 )); then _EDGE_WHY="vhost çözümlenemedi (${_NGX_ERR:-?}): ${vhost}"; return 1; fi
+    for (( i = 1; i <= _EWS_N; i++ )); do
+        (( _EWS_443[i] )) || continue
+        seen=1
+        if [[ "${_EWS_AL[i]}" != "$want" ]]; then
+            _EDGE_WHY="vhost 443 bloğunun access_log yolu '${_EWS_AL[i]:-yok}' — beklenen ${want} (konum düzeyi günlük aynı kök-yalnız dosyaya yazar); 'srvctl domain rate-limit ${domain} <mevcut-profil>' vhost'u şablondan yeniden üretir"; return 1
+        fi
+    done
+    (( seen )) || { _EDGE_WHY="vhost'ta 443 sunucu bloğu yok: ${vhost}"; return 1; }
+    return 0
+}
+
+# 30-srvctl-ws-board.conf ya da conf.d/srvctl-ws.conf VAR ama srvctl üretimi değilse reddedilir. PREDİKAT, 0 = yabancı yok. $1 sname
+_edge_ws_foreign() {
+    local f hf
+    f=$(_edge_ws_file "$1"); hf=$(_edge_ws_http_file)
+    if [[ -e "$f" || -L "$f" ]] && ! _edge_is_generated "$1" "$f"; then
+        _EDGE_WHY="${_EDGE_WS_BOARD_FILE} VAR ama srvctl üretimi değil (kayıtsız/değiştirilmiş) — dokunulmadı: ${f}. İnceleyin: srvctl domain nginx-audit"; return 1
+    fi
+    if [[ -e "$hf" || -L "$hf" ]] && ! _edge_is_generated GLOBAL "$hf"; then
+        _EDGE_WHY="${_EDGE_WS_HTTP_FILE} VAR ama srvctl üretimi değil (kayıtsız/değiştirilmiş) — dokunulmadı: ${hf}"; return 1
+    fi
+    return 0
+}
+
+# Kiracı yolunda YALNIZ lstat okuması. shared/ws web_<sname> sahipli 0750 gerçek dizin; board.sock varsa gerçek soket ve
+# web_<sname> sahipli (sembolik bağ nginx'in connect()'inde izlenirdi); soket henüz yoksa engel DEĞİL (uyarı: _edge_ws_warns). PREDİKAT. $1 domain $2 sname
+_edge_ws_tenant_check() {
+    local domain="$1" owner="web_${2}" wdir sock p
+    wdir="${WEB_ROOT}/${domain}/shared/ws"; sock=$(_edge_ws_sock "$domain")
+    for p in "${WEB_ROOT}/${domain}/shared" "$wdir" "$sock"; do
+        if [[ -L "$p" ]]; then _EDGE_WHY="${p} sembolik bağ — nginx bağı izler (başka alanın soketine yönlenebilir)"; return 1; fi
+    done
+    if [[ ! -d "$wdir" ]]; then
+        _EDGE_WHY="${wdir} yok ya da dizin değil (srvctl bu dizini YARATMAZ: operatör ${owner}:${owner} 0750 olarak oluşturur)"; return 1
+    fi
+    if [[ "$(_stat_owner "$wdir")" != "$owner" || "$(_stat_mode "$wdir")" != "750" ]]; then
+        _EDGE_WHY="${wdir} sahibi ${owner} değil ya da modu 750 değil"; return 1
+    fi
+    if [[ -e "$sock" ]] && [[ ! -S "$sock" || "$(_stat_owner "$sock")" != "$owner" ]]; then
+        _EDGE_WHY="${sock} soket değil ya da sahibi ${owner} değil"; return 1
+    fi
+    return 0
+}
+
+# custom.d/<sname>'de yorum dışı 'location = /ws/board' var mı (nginx çift tanımı reddeder; kiracı dosyası çözümlenemezse de ret). 0 = engel var
+_EDGE_WS_LOC=0
+_edge_ws_loc_cb() {
+    if [[ "$1" == "open" && "${3:-}" == "location" && "${4:-}" == "=" && "${5:-}" == "/ws/board" ]]; then _EDGE_WS_LOC=1; fi
+    return 0
+}
+_edge_ws_custom_conflict() {
+    local f rc
+    for f in "$(_domconf_fm_dir "$1")"/*.conf; do
+        [[ -f "$f" || -L "$f" ]] || continue
+        _EDGE_WS_LOC=0; rc=0
+        _domconf_nginx_parse "$f" _edge_ws_loc_cb || rc=$?
+        if (( rc != 0 )); then _EDGE_WHY="${f} çözümlenemedi (${_NGX_ERR:-?}) — 'location = /ws/board' çakışması doğrulanamadı"; return 0; fi
+        if (( _EDGE_WS_LOC )); then _EDGE_WHY="${f} 'location = /ws/board' tanımlıyor — nginx çift tanımı reddeder"; return 0; fi
+    done
+    return 1
+}
+
+# 'on' RET koşulları (salt-okur, kilitten önce; grant/rol/alan varlığı komutta): framework, vhost sırası, edge.d/kayıt güveni, soket yolu,
+# hız profili, kök günlük dizini, yabancı dosya, shared/ws, WORKER_COMMAND, custom.d çakışması. PREDİKAT, neden _EDGE_WHY. $1 domain $2 sname
+_edge_ws_on_gates() {
+    local domain="$1" sname="$2"
+    _edge_load_domain_lib || { _EDGE_WHY="domain modülü yüklenemedi"; return 1; }
+    if [[ "$(_domain_read_framework "$domain")" != "ci4" ]]; then _EDGE_WHY="ws-proxy yalnız framework=ci4 alanlar içindir"; return 1; fi
+    _edge_vhost_check "$domain" "$sname" || return 1
+    _edge_lockdir_trusted "$(_edge_lock_dir "$sname")" "$sname" || return 1
+    _edge_state_ok "$sname" || { _EDGE_WHY="köken kayıt dizini/kaydı güvenilmez (sahip/mod/yol): $(_edge_dir)"; return 1; }
+    _edge_ws_sock_valid "$domain" || { _EDGE_WHY="türetilen soket yolu uygun değil (güvenli karakter, '..' yok, 100 bayttan kısa): $(_edge_ws_sock "$domain")"; return 1; }
+    _edge_ws_conn_ok "$domain" || { _EDGE_WHY="alanın hız profilinde bağlantı/IP sınırı 20'nin altında — konum düzeyi limit_conn 20 onu gevşetirdi: 'srvctl domain rate-limit ${domain} <profil>'"; return 1; }
+    _edge_ws_log_check "$domain" || return 1
+    _edge_ws_foreign "$sname" || return 1
+    _edge_ws_tenant_check "$domain" "$sname" || return 1
+    _domain_worker_command_declared "$domain" || { _EDGE_WHY="WORKER_COMMAND beyan edilmemiş — önce: srvctl domain worker ${domain} command \"spark <komut>\""; return 1; }
+    if _edge_ws_custom_conflict "$sname"; then return 1; fi
+    return 0
+}
+
+# Yalnız UYARI (engel değil): soket yok, AppArmor kuralı/enforce, real_ip_header, www-data grubu. Satır sonu ayrık, _EDGE_WS_WARNS. $1 domain $2 sname
+_EDGE_WS_WARNS=""
+_edge_ws_worker_active() { _edge_load_security_lib && _audit_domain_active_worker_units "$1" >/dev/null 2>&1; }
+_edge_ws_warns() {
+    local domain="$1" sname="$2" prof aa line grp found=0
+    _EDGE_WS_WARNS=""
+    [[ -e "$(_edge_ws_sock "$domain")" ]] || _EDGE_WS_WARNS+="board.sock yok — worker henüz dinlemiyor (/ws/board o zamana dek 502 verir)"$'\n'
+    prof="${SRVCTL_APPARMOR_DIR:-/etc/apparmor.d}/srvctl-${sname}-cli"
+    if ! grep -qsF 'shared/ws/board.sock rw,' "$prof"; then
+        _EDGE_WS_WARNS+="AppArmor kuralı yok (${prof}: 'shared/ws/board.sock rw,') — worker soketi bind edemez; 'srvctl domain repair ${domain}'"$'\n'
+    elif ! command -v aa-status >/dev/null 2>&1; then
+        _EDGE_WS_WARNS+="aa-status yok — srvctl-${sname}-cli profilinin enforce olduğu doğrulanamadı"$'\n'
+    elif _edge_load_security_lib; then
+        aa=$(aa-status 2>/dev/null) || aa=""
+        _audit_aa_enforced "$aa" "srvctl-${sname}-cli" || _EDGE_WS_WARNS+="srvctl-${sname}-cli AppArmor profili enforce modda değil — 'srvctl domain repair ${domain}'"$'\n'
+    fi
+    while IFS= read -r line; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        if [[ "$line" == "real_ip_header CF-Connecting-IP"* ]]; then found=1; fi
+    done < <(nginx -T 2>/dev/null)
+    (( found )) || _EDGE_WS_WARNS+="nginx -T'de 'real_ip_header CF-Connecting-IP' yok — limit_conn anahtarı istemci değil Cloudflare IP'si olur (WS-4/WS-5)"$'\n'
+    grp=$(id -nG www-data 2>/dev/null) || grp=""
+    [[ " ${grp} " == *" web_${sname} "* ]] || _EDGE_WS_WARNS+="www-data 'web_${sname}' grubunda değil — nginx soketi açamaz (502)"$'\n'
+    return 0
+}
+_edge_ws_warn_print() {
+    local line
+    _edge_ws_warns "$1" "$2"
+    while IFS= read -r line; do if [[ -n "$line" ]]; then warn "UYARI: ${line}"; fi; done <<< "$_EDGE_WS_WARNS"
+    if ! _edge_ws_worker_active "$2"; then warn "UYARI: srvctl-worker-${2}@* etkin değil — soketi dinleyen süreç yok: srvctl domain worker ${1} start"; fi
+    return 0
+}
+
+# Dosya içeriği: yorum dışı TEK proxy_pass ve türetilmiş yol, add_header yok. PREDİKAT, neden _EDGE_WHY. $1 domain $2 dosya
+_EWS_PP=0; _EWS_PP_VAL=""; _EWS_AH=0
+_edge_ws_file_cb() {
+    [[ "$1" == "stmt" ]] || return 0
+    case "${3:-}" in
+        proxy_pass) _EWS_PP=$((_EWS_PP + 1)); _EWS_PP_VAL="${4:-}" ;;
+        add_header) _EWS_AH=$((_EWS_AH + 1)) ;;
+    esac
+    return 0
+}
+_edge_ws_file_ok() {
+    local want rc=0
+    want="http://unix:$(_edge_ws_sock "$1")"
+    _EWS_PP=0; _EWS_PP_VAL=""; _EWS_AH=0
+    _domconf_nginx_parse "$2" _edge_ws_file_cb || rc=$?
+    if (( rc != 0 )); then _EDGE_WHY="${2} çözümlenemedi (${_NGX_ERR:-?})"; return 1; fi
+    if (( _EWS_PP != 1 )) || [[ "$_EWS_PP_VAL" != "$want" ]]; then
+        _EDGE_WHY="yorum dışı proxy_pass sayısı ${_EWS_PP} ya da hedefi '${_EWS_PP_VAL:-yok}' türetilmiş '${want}' değil"; return 1
+    fi
+    if (( _EWS_AH != 0 )); then _EDGE_WHY="dosyada add_header var (üst bloğun güvenlik başlıklarını düşürür)"; return 1; fi
+    return 0
+}
+
+# Kuru kipte yazılmaz; içerik zaten diskteki üretilmiş dosyayla aynıysa nginx -t/reload çalışmaz. PREDİKAT. $1 dosya $2 içerik
+_edge_ws_same() { [[ -f "$1" && "$(_domconf_sha256_file "$1")" == "$(_domconf_sha256_text "$2")" ]]; }
+
+_edge_ws_on_locked() {
+    local domain="$1" sname="$2" dir="$3" dry="$4" f hf board http rc=0 need_http=1 need_board=1
+    f="${dir}/${_EDGE_WS_BOARD_FILE}"; hf=$(_edge_ws_http_file)
+    if (( dry )); then
+        _edge_state_ok "" || { warn "köken kayıt dizini güvenilmez: $(_edge_dir)"; return 1; }
+    else
+        _edge_prepare_dir || return 1
+    fi
+    board=$(_edge_ws_board_render "$domain") || { warn "ws-board şablonu render edilemedi (soket yolu uygunsuz ya da kalan jeton)"; return 1; }
+    http=$(_edge_ws_http_render) || { warn "ws-http şablonu render edilemedi"; return 1; }
+    if ! _edge_ws_foreign "$sname"; then warn "${_EDGE_WHY} — ÜZERİNE YAZILMADI"; return 1; fi
+    if (( dry )); then
+        info "DRY-OK (yazım yok): ${hf} ve ${f} yazılır, nginx -t, reload. İçerik:"
+        _edge_ws_indent "$http"
+        _edge_ws_indent "$board"
+        return 0
+    fi
+    [[ -d "$(_edge_conf_d)" ]] || { warn "conf.d dizini yok: $(_edge_conf_d)"; return 1; }
+    _edge_ws_same "$hf" "$http" && need_http=0
+    _edge_ws_same "$f" "$board" && need_board=0
+    if (( need_http == 0 && need_board == 0 )); then
+        info "ws-proxy zaten AÇIK, değişiklik yok: ${domain} (nginx -t/reload çalıştırılmadı)"
+        return 0
+    fi
+    if [[ ! -d "$dir" ]]; then
+        { mkdir -p "$(_edge_edge_d)" && chmod 755 "$(_edge_edge_d)" && mkdir -p "$dir" && chmod 755 "$dir"; } || { warn "edge.d dizini oluşturulamadı: ${dir}"; return 1; }
+    fi
+    if (( need_http )); then
+        _edge_apply_file "$hf" "$http" GLOBAL ws-http "tpl=1" || rc=$?
+        _edge_report_rc "$rc" "ws-http" || return 1
+    fi
+    if (( need_board )); then
+        rc=0
+        _edge_apply_file "$f" "$board" "$sname" ws-board "tpl=1" || rc=$?
+        _edge_report_rc "$rc" "ws-board" || return 1
+    fi
+    success "ws-proxy AÇIK: ${domain} (wss://${domain}/ws/board → $(_edge_ws_sock "$domain"))"
+    log_action "WS-PROXY ON: ${domain}"
+    return 0
+}
+
+_edge_ws_off_locked() {
+    local domain="$1" sname="$2" dir="$3" dry="$4" f rc=0
+    f="${dir}/${_EDGE_WS_BOARD_FILE}"
+    if (( dry )); then
+        _edge_state_ok "" || { warn "köken kayıt dizini güvenilmez: $(_edge_dir)"; return 1; }
+    else
+        _edge_prepare_dir || return 1
+    fi
+    if [[ ! -e "$f" && ! -L "$f" ]]; then
+        if (( dry )); then info "DRY-OK: ws-proxy zaten KAPALI: ${domain}"; return 0; fi
+        _edge_rec_get "$sname" ws-board && { _edge_rec_set "$sname" ws-board "" "" || true; _edge_rec_gc "$sname"; }
+        info "ws-proxy zaten KAPALI: ${domain}"
+        return 0
+    fi
+    if ! _edge_is_generated "$sname" "$f"; then
+        warn "${_EDGE_WS_BOARD_FILE} srvctl üretimi DEĞİL (kayıtsız/değiştirilmiş) — SİLİNMEDİ: ${f}. İnceleyin: srvctl domain nginx-audit ${domain}"
+        return 1
+    fi
+    if (( dry )); then info "DRY-OK (yazım yok): ${f} silinir, nginx -t, reload (conf.d/${_EDGE_WS_HTTP_FILE} ortak dosyası kalır)"; return 0; fi
+    _edge_remove_file "$f" "$sname" ws-board || rc=$?
+    _edge_report_rc "$rc" "ws-proxy off" || return 1
+    rmdir "$dir" 2>/dev/null || true
+    success "ws-proxy KAPALI: ${domain}"
+    log_action "WS-PROXY OFF: ${domain}"
+    return 0
+}
+
+_edge_ws_status() {
+    local domain="$1" sname="$2" dir="$3" f st="KAPALI" rc=0 line
+    f="${dir}/${_EDGE_WS_BOARD_FILE}"
+    if [[ -e "$f" || -L "$f" ]]; then
+        if _edge_is_generated "$sname" "$f"; then st="AÇIK"; else st="BOZUK"; rc=1; fi
+    elif _edge_rec_get "$sname" ws-board; then
+        st="BOZUK"; rc=1
+    fi
+    echo "ws-proxy ${domain}: ${st} (${f})"
+    if [[ "$st" == "BOZUK" ]]; then
+        echo "  ${f} srvctl kaydıyla eşleşmiyor ya da yok (kayıtsız/değiştirilmiş/silinmiş) — srvctl domain nginx-audit ${domain}"
+    fi
+    if [[ "$st" == "AÇIK" ]]; then
+        if ! _edge_vhost_check "$domain" "$sname"; then echo "  UYARI: vhost sırası: ${_EDGE_WHY}"; rc=1; fi
+        if ! _edge_ws_tenant_check "$domain" "$sname"; then echo "  UYARI: ${_EDGE_WHY}"; rc=1; fi
+        if ! _edge_ws_worker_active "$sname"; then echo "  UYARI: srvctl-worker-${sname}@* etkin değil — soketi dinleyen süreç yok"; rc=1; fi
+        _edge_ws_warns "$domain" "$sname"
+        while IFS= read -r line; do if [[ -n "$line" ]]; then echo "  UYARI: ${line}"; rc=1; fi; done <<< "$_EDGE_WS_WARNS"
+    fi
+    return "$rc"
+}
+
+_edge_ws_cmd() {
+    local usage="srvctl domain ws-proxy <alan> <on|off|status> [--dry] | ws-proxy --capabilities"
+    if [[ "${1:-}" == "--capabilities" && $# -eq 1 ]]; then
+        printf 'srvctl-ws-proxy-caps v1 path=/ws/board sock=shared/ws/board.sock dry=1 rollback-nginx-t=1 audit=1 http-conf=conf.d/srvctl-ws.conf\n'
+        return 0
+    fi
+    if _edge_usage_flag "${1:-}"; then echo "  Kullanım: ${usage}"; return 0; fi
+    local domain="${1:-}" action="${2:-}" dry=0 arg sname dir rc=0
+    if [[ $# -ge 2 ]]; then shift 2; else set --; fi
+    for arg in "$@"; do
+        case "$arg" in
+            --dry) dry=1 ;;
+            *) error "Bilinmeyen seçenek ya da fazla argüman: ${arg} (kullanım: ${usage}; yol/soket/URL alınmaz)" ;;
+        esac
+    done
+    [[ -n "$domain" && -n "$action" ]] || error "Kullanım: ${usage}"
+    require_role admin
+    require_domain_grant "$domain"
+    domain_exists "$domain" || error "Domain bulunamadı: ${domain}"
+    sname=$(safe_name "$domain")
+    [[ -n "$sname" ]] && assert_safe_ident "$sname" || error "Geçersiz domain kimliği: ${domain}"
+    dir=$(_edge_lock_dir "$sname")
+    case "$action" in
+        status)
+            _edge_ws_status "$domain" "$sname" "$dir" || return 1
+            return 0 ;;
+        on|off) ;;
+        *) error "Bilinmeyen eylem: ${action} (on|off|status)" ;;
+    esac
+    if [[ "$action" == "on" ]]; then
+        _edge_ws_on_gates "$domain" "$sname" || error "ws-proxy açılamaz: ${_EDGE_WHY} — HİÇBİR ŞEY yazılmadı"
+        _edge_with_lock "$dry" _edge_ws_on_locked "$domain" "$sname" "$dir" "$dry" || rc=$?
+        (( rc != 0 )) || _edge_ws_warn_print "$domain" "$sname"
+    else
+        _edge_lockdir_trusted "$dir" "$sname" || error "edge.d/${sname} güvenilmez: ${_EDGE_WHY} — HİÇBİR ŞEY yazılmadı"
+        _edge_with_lock "$dry" _edge_ws_off_locked "$domain" "$sname" "$dir" "$dry" || rc=$?
+    fi
+    (( rc == 0 )) || return 1
+    return 0
+}
+
 # ───────────────────────────────────────────────────────────────
 #  Dış kancalar: ssl/monitor (K13), domain remove, nginx-audit
 # ───────────────────────────────────────────────────────────────
@@ -1059,8 +1416,8 @@ _edge_purge_domain() {
 }
 
 _edge_purge_domain_locked() {
-    local domain="$1" sname="$2" conf lockf host="" fm_sha="" chost="" issued="" cert_ok=1
-    conf=$(_edge_fmup_conf "$sname"); lockf=$(_edge_lock_file "$sname")
+    local domain="$1" sname="$2" conf lockf wsf host="" fm_sha="" chost="" issued="" cert_ok=1
+    conf=$(_edge_fmup_conf "$sname"); lockf=$(_edge_lock_file "$sname"); wsf=$(_edge_ws_file "$sname")
     if _edge_rec_get "$sname" fm-up; then fm_sha="$_ER_SHA"; host="${_ER_EXTRA%% *}"; fi
     if _edge_rec_get "$sname" fm-up-cert; then chost="${_ER_EXTRA%% *}"; issued="${_ER_EXTRA##*issued=}"; fi
     # up conf: YALNIZ kayıtla eşleşiyorsa silinir (kayıtsız dosya operatörün olabilir; nginx onu hâlâ yükler → sertifikası da silinmez)
@@ -1076,9 +1433,14 @@ _edge_purge_domain_locked() {
     if [[ -e "$lockf" || -L "$lockf" ]]; then
         if _edge_is_generated "$sname" "$lockf"; then rm -f -- "$lockf"; else warn "domain remove: ${lockf} srvctl üretimi DEĞİL — SİLİNMEDİ"; fi
     fi
+    # ws-proxy: edge.d/<safe>/30-srvctl-ws-board.conf (ortak conf.d/srvctl-ws.conf başka alanlarca kullanılır → kalır)
+    if [[ -e "$wsf" || -L "$wsf" ]]; then
+        if _edge_is_generated "$sname" "$wsf"; then rm -f -- "$wsf"; else warn "domain remove: ${wsf} srvctl üretimi DEĞİL — SİLİNMEDİ"; fi
+    fi
     rmdir "$(_edge_lock_dir "$sname")" 2>/dev/null || true
     _edge_rec_set "$sname" fm-up "" "" 2>/dev/null || true
     _edge_rec_set "$sname" origin-lock "" "" 2>/dev/null || true
+    _edge_rec_set "$sname" ws-board "" "" 2>/dev/null || true
     # sertifika: YALNIZ srvctl'in kendi aldığı (issued=1) ve nginx artık onu içeren bir blok yüklemiyorsa
     if (( cert_ok )) && [[ "$issued" == "1" && -n "$chost" ]] && validate_domain "$chost"; then
         if _edge_nginx_t; then
@@ -1100,7 +1462,7 @@ _edge_purge_domain_locked() {
 # nginx-audit: bu alanın kenar dosyalarını denetler (salt-okur). stdout: bulgu satırları; rc 1 = bulgu.
 # $3 = custom.d/<sname> (kiracı dizini): kilit artık edge.d'de; custom.d'de 05-srvctl-origin-lock.conf ESKİ/GÜVENSİZ yerdir.
 _edge_audit_domain() {
-    local domain="$1" sname="$2" dir="$3" rc=0 f conf legacy
+    local domain="$1" sname="$2" dir="$3" rc=0 f conf legacy wf
     f=$(_edge_lock_file "$sname")
     legacy="${dir}/${_EDGE_ORIGIN_LOCK_FILE}"
     if [[ -e "$legacy" || -L "$legacy" ]]; then
@@ -1126,6 +1488,20 @@ _edge_audit_domain() {
         else
             echo "BİLGİ: fm-up srvctl üretimi up sunucu bloğu (tanındı): ${_ER_EXTRA%% *}"
         fi
+    fi
+    wf=$(_edge_ws_file "$sname")
+    if [[ -e "$wf" || -L "$wf" ]]; then
+        if _edge_is_generated "$sname" "$wf"; then
+            echo "WS-BİLGİ: ${_EDGE_WS_BOARD_FILE}: srvctl üretimi ws-proxy (tanındı)"
+        else
+            echo "WS-BOZUK: ${wf} srvctl kaydıyla eşleşmiyor (kayıtsız/değiştirilmiş)"; rc=1
+        fi
+    fi
+    if _edge_rec_get "$sname" ws-board && [[ ! -e "$wf" ]]; then
+        echo "WS-YOK: ws-proxy kayıtlı ama ${wf} yok — yeniden: srvctl domain ws-proxy ${domain} on"; rc=1
+    fi
+    if _edge_rec_get "$sname" ws-board && ! _edge_vhost_check "$domain" "$sname"; then
+        echo "WS-VHOST-SIRASI: ${_EDGE_WHY}"; rc=1
     fi
     return "$rc"
 }

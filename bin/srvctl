@@ -132,6 +132,7 @@ case "${1:-help}" in
         echo -e "    ${CYAN}trusted sync${NC}                      Cloudflare/UptimeRobot IP'leri + köken kilidi geo dosyası"
         echo -e "    ${CYAN}domain origin-lock${NC} <alan> <on|off|status>  Köken kilidi (CF dışı doğrudan bağlantı 444)"
         echo -e "    ${CYAN}domain fm-up${NC} <alan> <on|off|status>  Cloudflare'siz yükleme adresi (up.<alan>)"
+        echo -e "    ${CYAN}domain ws-proxy${NC} <alan> <on|off|status> [--dry]  Pano WebSocket'i: nginx /ws/board → shared/ws/board.sock (yalnız ci4)"
         echo -e "    ${CYAN}ip ban${NC} <ip>                       IP engelle"
         echo -e "    ${CYAN}ip whitelist${NC} add <ip>             Beyaz listeye ekle"
         echo -e "    ${CYAN}ip geoblock${NC} add <ülke>            Ülke engelle"
