@@ -572,7 +572,8 @@ _check_lock_dir_ownership() {
 _log_paths_scan() {
     local re="$1" target="$2" out rc
     [[ -L "$target" ]] && return 2
-    out="$(grep -rhE -- "$re" "$target" 2>/dev/null)"; rc=$?
+    rc=0
+    out="$(grep -rhE -- "$re" "$target" 2>/dev/null)" || rc=$?
     [[ "$out" == *"${WEB_ROOT}/"* ]] && return 0
     (( rc > 1 )) && return 2
     return 1
@@ -591,17 +592,17 @@ _check_log_paths() {
     local fpm_re='^(error_log|access\.log|slowlog)[[:space:]]*='
     local pool conf rc open=0 unreadable="" pool_seen=0
 
-    _log_paths_scan "$nginx_re" "$vhost"; rc=$?
+    rc=0; _log_paths_scan "$nginx_re" "$vhost" || rc=$?
     case "$rc" in 0) open=1 ;; 2) unreadable+=" ${vhost}" ;; esac
     if [[ -e "$custom" || -L "$custom" ]]; then
-        _log_paths_scan "$nginx_re" "$custom"; rc=$?
+        rc=0; _log_paths_scan "$nginx_re" "$custom" || rc=$?
         case "$rc" in 0) open=1 ;; 2) unreadable+=" ${custom}" ;; esac
     fi
     for pool in "${SRVCTL_FPM_DIR:-/etc/srvctl/fpm}/${sname}.conf" \
                 "${SRVCTL_PHP_ETC:-/etc/php}/${php_ver}/fpm/pool.d/${sname}.conf"; do
         [[ -e "$pool" || -L "$pool" ]] || continue
         pool_seen=1
-        _log_paths_scan "$fpm_re" "$pool"; rc=$?
+        rc=0; _log_paths_scan "$fpm_re" "$pool" || rc=$?
         case "$rc" in 0) open=1 ;; 2) unreadable+=" ${pool}" ;; esac
     done
     (( pool_seen )) || unreadable+=" ${SRVCTL_FPM_DIR:-/etc/srvctl/fpm}/${sname}.conf"
@@ -615,6 +616,114 @@ _check_log_paths() {
     fi
     conf="${SRVCTL_LOGROTATE_DIR:-/etc/logrotate.d}/srvctl-${sname}"
     [[ -f "$conf" ]] || "$on_warn" "${domain}: logrotate dosyası yok (${conf}) — 'srvctl domain repair ${domain}' üretir"
+}
+
+# ws-proxy (srvctl domain ws-proxy <alan> on) denetimi — kayıt VE dosya yoksa SESSİZ (opt-in). FAIL: kayıtlı dosya yok/tanınmıyor, proxy_pass
+# türetilmiş soket yolundan farklı ya da add_header var, WORKER_COMMAND boş, aktif worker yok, shared/ws ya da board.sock bağ/tür/sahip
+# yanlış, vhost sırası bozuk. WARN: AppArmor kuralı/enforce, real_ip_header, www-data grubu, board.sock yok, worker türetilen yolda dinlemiyor.
+# Kullanım: _check_ws_proxy <on_pass> <on_fail> <on_warn> <domain> <sname>
+# Test dikişleri: SRVCTL_STATE_DIR, SRVCTL_NGINX_EDGE_DIR, SITES_AVAILABLE, SRVCTL_APPARMOR_DIR. 'cmd; rc=$?' KULLANILMAZ (errexit).
+_security_load_edge_lib() {
+    declare -F _edge_ws_file >/dev/null 2>&1 && return 0
+    local lib="${SRVCTL_ROOT}/lib/edge.sh"
+    [[ -f "$lib" ]] || return 1
+    # shellcheck disable=SC1090
+    source "$lib" || return 1
+    declare -F _edge_ws_file >/dev/null 2>&1
+}
+_check_ws_proxy() {
+    local on_pass="$1" on_fail="$2" on_warn="$3" domain="$4" sname="$5"
+    local f has_rec=0 has_file=0 bad=0 sock units="" unit pid listen line found
+    _security_load_edge_lib && _security_load_domain_lib || { "$on_warn" "${domain}: ws-proxy denetimi yapılamadı (edge/domain modülü yüklenemedi)"; return 0; }
+    f=$(_edge_ws_file "$sname")
+    if _edge_rec_get "$sname" ws-board; then has_rec=1; fi
+    if [[ -e "$f" || -L "$f" ]]; then has_file=1; fi
+    (( has_rec || has_file )) || return 0
+
+    if (( has_file )) && _edge_is_generated "$sname" "$f"; then
+        if ! _edge_ws_file_ok "$domain" "$f"; then "$on_fail" "${domain}: ws-proxy dosyası bozuk: ${_EDGE_WHY}"; bad=1; fi
+    elif (( has_file )); then
+        "$on_fail" "${domain}: ${f} srvctl kaydıyla eşleşmiyor (kayıtsız/değiştirilmiş) — 'srvctl domain nginx-audit ${domain}'"; bad=1
+    else
+        "$on_fail" "${domain}: ws-proxy kayıtlı ama ${f} yok — 'srvctl domain ws-proxy ${domain} on'"; bad=1
+    fi
+    if ! _domain_worker_command_declared "$domain"; then
+        "$on_fail" "${domain}: ws-proxy açık ama WORKER_COMMAND beyan edilmemiş — soketi açacak süreç yok"; bad=1
+    fi
+    if ! units=$(_audit_domain_active_worker_units "$sname"); then
+        "$on_fail" "${domain}: ws-proxy açık ama aktif worker yok (srvctl-worker-${sname}@*) — /ws/board 502 verir"; bad=1
+    fi
+    if ! _edge_ws_tenant_check "$domain" "$sname"; then "$on_fail" "${domain}: ws-proxy: ${_EDGE_WHY}"; bad=1; fi
+    if ! _edge_vhost_check "$domain" "$sname"; then "$on_fail" "${domain}: ws-proxy vhost sırası: ${_EDGE_WHY}"; bad=1; fi
+    (( bad )) || "$on_pass" "${domain}: ws-proxy dosyası srvctl üretimi, tek proxy_pass türetilmiş soket yolunda; worker/shared/ws/vhost sırası sağlam"
+
+    _edge_ws_warns "$domain" "$sname"
+    while IFS= read -r line; do
+        if [[ -n "$line" ]]; then "$on_warn" "${domain}: ws-proxy: ${line}"; fi
+    done <<< "$_EDGE_WS_WARNS"
+    sock=$(_edge_ws_sock "$domain")
+    if [[ -n "$units" && -S "$sock" ]]; then
+        listen=""
+        if command -v ss >/dev/null 2>&1; then listen=$(ss -xlp 2>/dev/null) || listen=""; fi
+        while IFS= read -r unit; do
+            [[ -n "$unit" ]] || continue
+            pid=""
+            if ! pid=$(_audit_unit_mainpid "$unit"); then continue; fi
+            found=0
+            while IFS= read -r line; do
+                if [[ "$line" == *" ${sock} "* && "$line" == *"pid=${pid},"* ]]; then found=1; fi
+            done <<< "$listen"
+            (( found )) || "$on_warn" "${domain}: ws-proxy: worker (${unit}, PID ${pid}) ${sock} yolunda dinlemiyor (ss -xlp) — başka bir yola bind etmiş olabilir"
+        done <<< "$units"
+    fi
+    return 0
+}
+
+# FPM yavaş-istek izleyicisi (request_slowlog_timeout > 0) istek sürecini ptrace ile okur; FPM birimi SystemCallFilter ile
+# ptrace'i yasaklıyorsa süreyi aşan her istek ana süreci SIGSYS ile öldürür (status=31/SYS, site 502).
+# Etkin pool konfiginde süre 0'dan farklıysa VE birim ptrace'i yasaklıyorsa FAIL; süre açık ama birim okunamazsa WARN.
+# Etkin yapılandırma: izole conf varsa o (+ srvctl-fpm-<sname>.service), yoksa paylaşılan pool.d (+ php<ver>-fpm 10-srvctl-seccomp drop-in).
+# Yapılandırma yoksa sessizdir: onu _check_log_paths FAIL eder. Son atama geçerlidir (php-fpm ini sırası).
+# Kullanım: _check_fpm_slowlog_ptrace <on_pass> <on_fail> <on_warn> <domain> <sname> <php_ver>
+# Test dikişleri: SRVCTL_FPM_DIR, SRVCTL_PHP_ETC, SRVCTL_SYSTEMD_DIR.
+_check_fpm_slowlog_ptrace() {
+    local on_pass="$1" on_fail="$2" on_warn="$3" domain="$4" sname="$5" php_ver="$6"
+    local sysd="${SRVCTL_SYSTEMD_DIR:-/etc/systemd/system}"
+    local conf="${SRVCTL_FPM_DIR:-/etc/srvctl/fpm}/${sname}.conf"
+    local unit="${sysd}/srvctl-fpm-${sname}.service"
+    if [[ ! -e "$conf" ]]; then
+        conf="${SRVCTL_PHP_ETC:-/etc/php}/${php_ver}/fpm/pool.d/${sname}.conf"
+        unit="${sysd}/php${php_ver}-fpm.service.d/10-srvctl-seccomp.conf"
+    fi
+    [[ -r "$conf" ]] || return 0
+
+    local line timeout="" denied=0
+    local timeout_re='^request_slowlog_timeout[[:space:]]*=[[:space:]]*([^[:space:];]*)'
+    local filter_re='^[[:space:]]*SystemCallFilter=[[:space:]]*~(.*)$'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ $timeout_re ]]; then
+            timeout="${BASH_REMATCH[1]}"
+        fi
+    done < "$conf"
+    if [[ ! "$timeout" =~ [1-9] ]]; then
+        "$on_pass" "${domain}: FPM slowlog izleyicisi kapalı — seccomp ptrace yasağıyla çelişmiyor"
+        return 0
+    fi
+
+    if [[ ! -r "$unit" ]]; then
+        "$on_warn" "${domain}: request_slowlog_timeout=${timeout} açık ama FPM birimi okunamadı (${unit}) — ptrace yasağıyla çelişki doğrulanamadı — 'srvctl domain repair ${domain}' çalıştırın"
+        return 0
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ $filter_re ]] && [[ " ${BASH_REMATCH[1]} " == *" ptrace "* ]]; then
+            denied=1
+        fi
+    done < "$unit"
+    if (( denied )); then
+        "$on_fail" "${domain}: request_slowlog_timeout=${timeout} ama FPM birimi ptrace'i yasaklıyor — bu süreyi aşan her istek FPM ana sürecini öldürür (SIGSYS, site 502) — 'srvctl domain repair ${domain}' çalıştırın"
+    else
+        "$on_pass" "${domain}: request_slowlog_timeout=${timeout} ve FPM birimi ptrace'i yasaklamıyor — çelişki yok"
+    fi
 }
 
 # ───────────────────────────────────────────────────────────────
@@ -1040,6 +1149,7 @@ _security_audit() {
         # yalnız "tanımlı+aktif ama enforce değil" durumunda artar.
         _check_worker_aa _pass _fail _warn_result "$domain" "$sname"
         _check_scheduler_aa _pass _fail _warn_result "$domain" "$sname"
+        _check_ws_proxy _pass _fail _warn_result "$domain" "$sname"
 
         # Deploy kilit dizini sahipliği (KRİTİK — bkz. _audit_lock_dir_verdict
         # başlık yorumu). Kaynak kodu düzeltmek MEVCUT kurulumları onarmaz;
@@ -1047,6 +1157,7 @@ _security_audit() {
         # bağı FAIL olarak raporlar.
         _check_lock_dir_ownership _pass _fail _warn_result "$domain" "$sname"
         _check_log_paths _pass _fail _warn_result "$domain" "$sname" "$php_ver"
+        _check_fpm_slowlog_ptrace _pass _fail _warn_result "$domain" "$sname" "$php_ver"
 
         # Dosya izinleri
         local perm

@@ -81,6 +81,7 @@ cmd_domain() {
         nginx-audit) _domain_load_conf_lib || error "domconf modülü yüklenemedi"; _domconf_nginx_audit "${@:2}" ;;
         origin-lock) _domain_load_conf_lib || error "domconf/edge modülü yüklenemedi"; _edge_origin_lock_cmd "${@:2}" ;;
         fm-up)     _domain_load_conf_lib || error "domconf/edge modülü yüklenemedi"; _edge_fmup_cmd "${@:2}" ;;
+        ws-proxy)  _domain_load_conf_lib || error "domconf/edge modülü yüklenemedi"; _edge_ws_cmd "${@:2}" ;;
         open-basedir) _domain_load_conf_lib || error "domconf modülü yüklenemedi"; _domconf_open_basedir "${@:2}" ;;
         staging)   _domain_staging "${@:2}" ;;
         migrate)    _domain_migrate "${@:2}" ;;
@@ -192,6 +193,11 @@ cmd_domain() {
             echo "                                     Cloudflare'siz YÜKLEME ADRESİ (DNS-only up.<domain>): ayrı nginx sunucu bloğu,"
             echo "                                     Let's Encrypt (webroot), CORS tam köken; 20/90 kapıları TEK KAYNAK."
             echo "                                     on: önce dig A = sunucunun IPv4'ü ve CF dışı (aksi DUR). fm-up --capabilities"
+            echo "    ws-proxy <domain> <on|off|status> [--dry]"
+            echo "                                     Pano WebSocket'i: nginx /ws/board → <domain>/shared/ws/board.sock (yalnız ci4, admin + alan yetkisi;"
+            echo "                                     yol/soket/URL ALINMAZ). edge.d/<safe>/30-srvctl-ws-board.conf + ortak conf.d/srvctl-ws.conf."
+            echo "                                     on önkoşulları reddedilir (framework, vhost sırası, kök günlük dizini, shared/ws 0750 web_<safe>,"
+            echo "                                     WORKER_COMMAND ...); önce --dry. ws-proxy --capabilities -> srvctl-ws-proxy-caps v1 ..."
             echo "    fm-root <domain>|--all [--apply]"
             echo "                                     YALNIZ /_fm 403 kökü + FM dosyaları (repair'in FPM/AppArmor/"
             echo "                                     DB/Redis yan etkileri YOK). Varsayılan KURU: yapılacak işi"
@@ -1241,8 +1247,18 @@ _domain_repair() {
     # sağlar (bir sonraki 'domain add' bu temizliğe muhtaç kalmadan önce).
     _domain_fpm_purge_ghost_pools "$php_ver"
 
+    # Birim durdurulmadan ÖNCE yeni yapılandırma doğrulanır; geçmezse FPM'e dokunulmaz (bkz. _domain_fpm_precheck).
+    local fpm_ok=true
+    if $aa_ok && $using_isolated_fpm && ! _domain_fpm_precheck "$target" "$php_ver"; then
+        fpm_ok=false
+        repair_failed=true
+        warn "Yeni FPM yapılandırması doğrulanamadı — FPM'e DOKUNULMADI, eski yapılandırmayla çalışmaya devam ediyor (${target}); yukarıdaki hatayı düzeltip 'srvctl domain repair ${target}' ile tekrar deneyin"
+    fi
+
     if ! $aa_ok; then
         info "FPM adımı atlandı (AppArmor profili yüklenemedi) — pool/unit yeniden üretilmedi, FPM durdurulmadı"
+    elif ! $fpm_ok; then
+        info "FPM adımı atlandı (yeni yapılandırma doğrulanamadı) — pool/unit yeniden üretilmedi, FPM durdurulmadı"
     elif $using_isolated_fpm; then
         info "Domain izole FPM unit kullanıyor (srvctl-fpm-${sname}.service) — pool tanımı paylaşılan pool.d/'ye DEĞİL izole hedefe yazılacak"
         # Unit'i ÖNCE durdur ki render+activate ESKİ config'le çalışır kalmasın
@@ -1482,6 +1498,8 @@ SQL
     # DOKUNULMAZ.
     if ! $aa_ok; then
         info "FPM yeniden başlatılmadı (AppArmor profili yüklenemedi) — FPM eski hâliyle çalışıyor"
+    elif ! $fpm_ok; then
+        info "FPM yeniden başlatılmadı (yeni yapılandırma doğrulanamadı) — FPM eski hâliyle çalışıyor"
     elif $using_isolated_fpm; then
         info "İzole FPM unit zaten yenilendi (adım 2/4) — paylaşılan php${php_ver}-fpm'e dokunulmadı (bu domain onu kullanmıyor)"
     else
@@ -2603,12 +2621,19 @@ _domain_render_php_overrides() {
 _domain_render_fpm_unit() {
     local domain="$1" php_version="$2"
     local sname; sname=$(safe_name "$domain")
-    local web_user="web_${sname}"
     local fpm_dir="${SRVCTL_FPM_DIR:-/etc/srvctl/fpm}"
     local sysd_dir="${SRVCTL_SYSTEMD_DIR:-/etc/systemd/system}"
     mkdir -p "$fpm_dir" "$sysd_dir"
-    local fpm_conf="${fpm_dir}/${sname}.conf"
-    local unit_file="${sysd_dir}/srvctl-fpm-${sname}.service"
+    _domain_render_fpm_files "$domain" "$php_version" \
+        "${fpm_dir}/${sname}.conf" "${sysd_dir}/srvctl-fpm-${sname}.service"
+}
+
+# Config + unit'i VERİLEN yollara üretir ('_domain_render_fpm_unit' gerçek yolları verir,
+# '_domain_fpm_precheck' geçici dizin verir). Hatada error() ile çıkar.
+_domain_render_fpm_files() {
+    local domain="$1" php_version="$2" fpm_conf="$3" unit_file="$4"
+    local sname; sname=$(safe_name "$domain")
+    local web_user="web_${sname}"
 
     # ─── Kaynak profili (GÖREV 2 — ops-infra sözleşmesi) ───
     # Domain'in KENDİ meta beyanından (RESOURCE_PROFILE) okunur — harden-fpm
@@ -2618,7 +2643,8 @@ _domain_render_fpm_unit() {
     # MEMORY_LIMIT token adları pool.conf.tpl'nin kendi TOKENS beyanıyla
     # (ops-infra) BİREBİR eşleşir. pm.process_idle_timeout TOKEN DEĞİL —
     # pool.conf.tpl içine sabit '10s' olarak gömülü, buradan BESLENMEZ.
-    local resource_profile; resource_profile=$(_domain_read_resource_profile "$domain")
+    # '|| return 1': '_domain_fpm_precheck' bu işlevi '( … ) || rc=1' içinde çağırır, orada errexit YOK SAYILIR.
+    local resource_profile; resource_profile=$(_domain_read_resource_profile "$domain") || return 1
     resource_profile_load "$resource_profile"
     # BUG 2: disable_functions listesi framework'e göre türetilir (ci4'te
     # 'putenv' hariç) — bkz. _domain_disable_functions_for başlık yorumu.
@@ -2626,9 +2652,9 @@ _domain_render_fpm_unit() {
     # düşer — _domain_read_framework'ün kendi güvenli fallback'i.
     local unit_framework
     # shellcheck disable=SC2034  # okuma KASITLI (meta doğrulama yan etkisi); değer şablona fw_declared üzerinden gider
-    unit_framework=$(_domain_read_framework "$domain")
+    unit_framework=$(_domain_read_framework "$domain") || return 1
     # disable_functions gevşetmesi AÇIK beyan ister (bkz. _domain_framework_declared)
-    local unit_fw_declared; unit_fw_declared=$(_domain_framework_declared "$domain")
+    local unit_fw_declared; unit_fw_declared=$(_domain_framework_declared "$domain") || return 1
 
     # ─── Per-domain .ini override'ları (2026-08-03) ───
     # Kaynak render'ın DIŞINDA (/etc/srvctl/php.d/<sname>.ini), uygulanması
@@ -2656,7 +2682,7 @@ _domain_render_fpm_unit() {
             "PM_MAX_SPARE_SERVERS=${RES_PM_MAX_SPARE_SERVERS}" \
             "MEMORY_LIMIT=${RES_MEMORY_LIMIT_MB}M" \
             "DISABLE_FUNCTIONS=$(_domain_disable_functions_for "$unit_fw_declared")"
-    } )
+    } ) || return 1
 
     # Override edilen anahtarların ŞABLON satırlarını DÜŞÜR — böylece pool'da
     # her anahtar TEK KEZ görünür ve php-fpm'in çift tanımda hangi değeri
@@ -2679,12 +2705,42 @@ _domain_render_fpm_unit() {
     {
         printf '%s\n' "$pool_out"
         _domain_render_php_overrides "$parsed_ini" "$ini_file"
-    } > "$fpm_conf"
+    } > "$fpm_conf" || return 1
     _domain_assert_no_leftover_tokens "$fpm_conf"
     render_template "${SRVCTL_TEMPLATES}/systemd/srvctl-fpm.service.tpl" \
         "DOMAIN=${domain}" "SAFE_NAME=${sname}" "PHP_VERSION=${php_version}" \
-        > "$unit_file"
+        > "$unit_file" || return 1
     _domain_assert_no_leftover_tokens "$unit_file"
+}
+
+# Yeni FPM config+unit'i FPM'e DOKUNMADAN doğrular: geçici dizine üretir (ini ayrıştırma, şablon, beslenmeyen token:
+# hepsi error() ile çıkabilir, bu yüzden alt kabukta) ve php-fpm varsa -t'den geçirir. 'domain repair' ve 'php-switch'
+# birimi DURDURMADAN ÖNCE çağırır — durdurduktan sonra çıkan hata siteyi kapalı bırakıyordu.
+# PREDİKAT: 0=geçerli, 1=geçersiz (neden stderr'de). Test dikişi: SRVCTL_PHP_FPM_SBIN_DIR.
+_domain_fpm_precheck() {
+    local domain="$1" php_version="$2" rc=0 out line
+    local sname; sname=$(safe_name "$domain")
+    # php-fpm -t kök olarak (AppArmor'suz) günlük dosyalarını açar; dizin kök-yalnız değilse hiç çalıştırılmaz.
+    if ! _dir_root_only "${SRVCTL_DOMAIN_LOG_ROOT}/${domain}"; then
+        warn "Kök günlük dizini kök-yalnız değil (${SRVCTL_DOMAIN_LOG_ROOT}/${domain}) — php-fpm -t ÇALIŞTIRILMADI; önce 'srvctl domain repair ${domain}'"
+        return 1
+    fi
+    local stage; stage=$(mktemp -d) || return 1
+    local fpm_bin="${SRVCTL_PHP_FPM_SBIN_DIR:-/usr/sbin}/php-fpm${php_version}"
+    # '||' bağlamında alt kabukta errexit kapalıdır; render hatası error() çıkışıyla yakalanır.
+    ( mkdir -p "${stage}/fpm" "${stage}/systemd" \
+        && _domain_render_fpm_files "$domain" "$php_version" \
+            "${stage}/fpm/${sname}.conf" "${stage}/systemd/srvctl-fpm-${sname}.service" ) || rc=1
+    if (( rc == 0 )) && [[ ! -x "$fpm_bin" ]]; then
+        warn "${fpm_bin} çalıştırılabilir değil — php-fpm -t ATLANDI; yalnız şablon/ini doğrulandı (${domain})"
+    fi
+    if (( rc == 0 )) && [[ -x "$fpm_bin" ]] && ! out=$("$fpm_bin" --fpm-config "${stage}/fpm/${sname}.conf" -t 2>&1); then
+        rc=1
+        warn "php-fpm -t yeni yapılandırmayı REDDETTİ (${domain}):"
+        while IFS= read -r line; do printf '    %s\n' "$line" >&2; done <<< "$out"
+    fi
+    rm -rf -- "${stage:?}"
+    return "$rc"
 }
 
 # Render edilmiş per-domain FPM unit'ini ETKİNLEŞTİRİR (systemctl — [HOST]).
@@ -5066,6 +5122,7 @@ _domain_unsuspend() {
 _domain_php_switch() {
     local domain="$1" new_ver="$2"
     [[ -z "$domain" || -z "$new_ver" ]] && error "Kullanım: srvctl domain php-switch <domain> <versiyon>"
+    assert_php_version "$new_ver" || error "Geçersiz PHP sürümü: ${new_ver} (beklenen biçim: 8.3)"
     domain_exists "$domain" || error "Domain bulunamadı: ${domain}"
     php_version_exists "$new_ver" || error "PHP ${new_ver} kurulu değil. Önce: apt install php${new_ver}-fpm"
 
@@ -5099,6 +5156,10 @@ _domain_php_switch() {
 
     header "PHP Sürüm Değişimi: ${old_ver} → ${new_ver} (${domain})"
     $is_isolated && info "Domain izole FPM unit'inde (${isolated_unit}) — config+unit yeniden üretilecek"
+    if $is_isolated; then
+        _domain_fpm_precheck "$domain" "$new_ver" \
+            || error "PHP ${new_ver} geçişi BAŞLATILMADI: yeni FPM yapılandırması doğrulanamadı — FPM'e DOKUNULMADI (${domain} php${old_ver}'te çalışıyor); yukarıdaki hatayı düzeltip tekrar deneyin"
+    fi
 
     step "1/5" "Chroot kütüphaneleri (php${new_ver}-fpm)..."
     # PHP-FPM, Eklentiler (Extensions) ve Shared Libraries

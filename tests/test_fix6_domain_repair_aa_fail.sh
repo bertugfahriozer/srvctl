@@ -59,7 +59,8 @@ cnt() { grep -c -- "$1" "$CALLS" || true; }
 _setup_domain() {
     local domain="$1" sname
     sname=$(safe_name "$domain")
-    mkdir -p "${WEB_ROOT}/${domain}"
+    mkdir -p "${WEB_ROOT}/${domain}" "${SRVCTL_DOMAIN_LOG_ROOT}/${domain}"
+    chmod 750 "${SRVCTL_DOMAIN_LOG_ROOT}/${domain}"
     _domain_write_credentials "$domain" "${WEB_ROOT}/${domain}" "web_${sname}" "8.3" \
         "db_${sname}" "usr_${sname}" "cleanpassdb1234" \
         "redis_${sname}" "cleanpassredis1234" "${sname}:"

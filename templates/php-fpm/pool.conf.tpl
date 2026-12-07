@@ -192,9 +192,10 @@ php_admin_value[mail.log] = /logs/php-mail.log
 access.log = /var/log/srvctl/{{DOMAIN}}/php-access.log
 access.format = "%R - %u %t \"%m %r\" %s %f %{mili}d %{kilo}M %C%%"
 
-; ─── Slowlog (yavaş sorguları yakala) ───
+; ─── Slowlog ───
+; KAPALI (0): slowlog izleyicisi ptrace ister, FPM birimi SystemCallFilter ile ptrace'i yasaklar; açık olsa 5 sn'yi aşan istek ana süreci SIGSYS ile öldürür.
 slowlog = /var/log/srvctl/{{DOMAIN}}/php-slow.log
-request_slowlog_timeout = 5s
+request_slowlog_timeout = 0
 
 ; ═══════════════════════════════════════════════
 ;  opcache.preload BU DOSYAYA EKLENMEZ — HOST'ta ÖLÇÜLDÜ, ETKİSİZ

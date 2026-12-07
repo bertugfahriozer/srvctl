@@ -49,8 +49,8 @@ for f in logrotate/domain.tpl php-fpm/pool.conf.tpl apparmor/profile.tpl; do
     assert_eq "$(grep -cE 'GUV[0-9]+-[0-9]+' "${SRVCTL_TEMPLATES}/${f}" | tr -d ' ')" "0" "templates/${f}: iç iş kimliği yok"
 done
 
-echo "== kalite: _domain_render_fpm_unit fpm-global render'ında ölü WEB_ROOT yok =="
-BODY="$(declare -f _domain_render_fpm_unit)"
+echo "== kalite: _domain_render_fpm_files fpm-global render'ında ölü WEB_ROOT yok =="
+BODY="$(declare -f _domain_render_fpm_files)"
 assert_eq "$(grep -c '{{WEB_ROOT}}' "${SRVCTL_TEMPLATES}/php-fpm/fpm-global.conf.tpl" | tr -d ' ')" "0" "fpm-global şablonu WEB_ROOT kullanmaz"
 GLOBAL_CALL="${BODY#*fpm-global.conf.tpl}"
 GLOBAL_CALL="${GLOBAL_CALL%%pool.conf.tpl*}"

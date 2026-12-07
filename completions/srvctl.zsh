@@ -59,6 +59,7 @@ _srvctl() {
                         'fm-auth:FileManager nginx dosyaları + köken kaydı (opt-in)'
                         'origin-lock:KÖKEN KİLİDİ: Cloudflare/yerel/kendi IP dışı doğrudan bağlantı 444 (on|off|status)'
                         'fm-up:Cloudflare olmadan YÜKLEME ADRESİ up.<alan> (on|off|status)'
+                        'ws-proxy:Pano WebSocket proxy (nginx /ws/board, yalnız ci4; on|off|status)'
                         'fm-root:YALNIZ /_fm 403 kökü (kuru varsayılan; --apply: yazım gerekirse tek nginx -t + tek reload)'
                         'staging:Staging ortamı oluştur'
                         'migrate:Sunucular arası taşı'
@@ -122,6 +123,15 @@ _srvctl() {
                             '--dry:Doğrula, HİÇBİR dosya yazma'
                         )
                         _describe 'domain origin-lock seçeneği' ol_flags
+                    elif [[ "${words[2]:-}" == "ws-proxy" && ${#words} -ge 4 ]]; then
+                        local -a ws_flags
+                        ws_flags=(
+                            'on:/ws/board proxy dosyasını aç (önkoşullar reddeder; önce --dry)'
+                            'off:Dosyayı kaldır (ortak conf.d/srvctl-ws.conf kalır)'
+                            'status:Durum + uyarılar'
+                            '--dry:Doğrula, HİÇBİR dosya yazma'
+                        )
+                        _describe 'domain ws-proxy seçeneği' ws_flags
                     elif [[ "${words[2]:-}" == "open-basedir" && ${#words} -ge 4 ]]; then
                         local -a ob_flags
                         ob_flags=(

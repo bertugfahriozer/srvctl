@@ -1274,6 +1274,46 @@ Tarayıcı yükleme parçaları (`PUT /_fm/up/<id>/<ofs>`) Cloudflare yerine DNS
 `srvctl domain nginx-audit --all` → (kullanıcı Cloudflare panelinden `A up → köken IPv4`, DNS-only) → `srvctl domain fm-up designwestgate.art on --dry` → `… on` → `… status`.
 Geri alma: `fm-up <alan> off [--purge-cert]`, `origin-lock <alan> off`, `tls-default off`; geo dosyası zararsızdır (yalnız kilit dosyası kullanır).
 
+### `srvctl domain ws-proxy <alan> on|off|status [--dry]` — pano WebSocket'i (`/ws/board`)
+
+nginx `location = /ws/board` isteğini alanın pano WebSocket sürecine (`<WEB_ROOT>/<alan>/shared/ws/board.sock`, worker açar) iletir. **Yalnız `framework=ci4` alanlar; `admin` rolü + alan yetkisi gerekir. Komut hiçbir değer almaz**
+(`--socket=…`, `--path=…`, fazladan argüman ⇒ hata, hiçbir şey yazılmaz): soket yolu alan adından türetilir ve `^/[A-Za-z0-9._/-]+/shared/ws/board\.sock$` ile 100 bayttan kısa olmalıdır.
+Üretilen dosyalar (root:644, köken kaydı `_edge/<safe>.edge` = `ws-board`, ortak dosya `GLOBAL.edge` = `ws-http`; hepsi `tpl=1`): `edge.d/<safe>/30-srvctl-ws-board.conf` (`templates/nginx/ws-board.conf.tpl`; vhost
+443 bloğu edge.d'yi zaten include eder, custom.d'ye girilmez) ve `conf.d/srvctl-ws.conf` (`ws-http.conf.tpl`: Upgrade/Connection `map`'leri ve tokensiz `log_format srvctl_ws`; ortak, sabit içerik; `off` bırakır).
+Konum: yalnız `GET` (`limit_except`), `limit_conn conn_per_ip 20`, `Upgrade`/`Connection` yalnız istemci `websocket` istediyse, `Cookie`/`Authorization` boş, `add_header` ve `error_log` YOK, erişim günlüğü
+kök-yalnız `/var/log/srvctl/<alan>/access.log` dosyasına token'sız `srvctl_ws` biçimiyle.
+
+* **`on` ret koşulları (kilitten önce, salt-okur; rc 1, hiçbir yazım):** framework ci4 değil; vhost'un 443 bloğunda `edge.d` include'u yok ya da custom.d'den sonra (ya da yalnız-HTTP vhost; çare iletide: `srvctl domain rate-limit <alan> <profil>`);
+  `edge.d/<safe>` ya da köken kayıt dizini güvenilmez; türetilen soket yolu uygunsuz/≥100 bayt; hız profilinde bağlantı/IP sınırı 20'nin altı; kök günlük dizini kök-yalnız değil ya da vhost 443 bloğunun `access_log`'u o dizini göstermiyor;
+  `30-srvctl-ws-board.conf` ya da `conf.d/srvctl-ws.conf` VAR ama srvctl üretimi değil; `shared/ws` yok/bağ/dizin değil/sahibi `web_<safe>` değil/modu 750 değil; `board.sock` var ama bağ/soket değil/sahibi `web_<safe>` değil;
+  `WORKER_COMMAND` beyan edilmemiş; custom.d'de yorum dışı `location = /ws/board` var (ya da custom.d dosyası çözümlenemiyor). Kiracı yolunda kök YALNIZ `lstat` ile okur; `shared/ws`'i srvctl YARATMAZ
+  (operatör `web_<safe>:web_<safe>` 0750 olarak oluşturur). **Yalnız uyarı (devam):** `board.sock` yok, worker etkin değil, `/etc/apparmor.d/srvctl-<safe>-cli` içinde `shared/ws/board.sock rw,` yok ya da profil enforce değil,
+  `nginx -T`'de `real_ip_header CF-Connecting-IP` yok, `id -nG www-data` içinde `web_<safe>` yok.
+* **Yazım:** `--dry` GERÇEK komutla aynı doğrulamayı yapar, kilit/dizin/kayıt YARATMAZ ve içeriği basar. Gerçek `on`: fm-auth kilidi altında ortak `conf.d/srvctl-ws.conf` (yoksa/eskiyse) → `nginx -t` → reload, sonra
+  `30-srvctl-ws-board.conf` → `nginx -t` → reload; `nginx -t` düşerse dosya ve kayıt önceki hâline döner, reload YAPILMAZ. İkinci `on` değişiklik yoksa `nginx -t`/reload çalıştırmaz. `off` yalnız srvctl üretimi
+  `30-srvctl-ws-board.conf`'u siler (kayıtsız/değiştirilmişi SİLMEZ, rc 1; dosya zaten yoksa "zaten KAPALI" rc 0). `domain remove` ws dosyasını ve kaydını temizler (edge.d'deki yabancı dosyaya dokunmaz);
+  `domain clone`/`staging` ws-proxy'yi TAŞIMAZ (kayıt `<safe>` anahtarlıdır); `self-update`/`init`/`install` bu dosyaları ÜRETMEZ.
+* **Denetim:** `domain nginx-audit` `WS-BİLGİ` (tanındı) / `WS-BOZUK` / `WS-YOK` / `WS-VHOST-SIRASI` satırları verir; `security audit` her ws-proxy'li alanda FAIL: kayıtlı dosya yok/tanınmıyor, `proxy_pass` ≠ 1 ya da türetilmiş soket
+  yolundan farklı, dosyada `add_header`, `WORKER_COMMAND` boş, aktif worker yok, `shared/ws`/`board.sock` bağ-tür-sahip yanlış, vhost sırası bozuk; WARN: yukarıdaki uyarılar ve worker'ın `ss -xlp`'de türetilen yolda dinlememesi.
+  ws-proxy kullanmayan alanlarda çıktı üretmez. `srvctl domain ws-proxy --capabilities` makinece okunur tek satır basar.
+
+**Canlıda sıra:** `srvctl domain ws-proxy <alan> on --dry` (içeriği ve uyarıları gör) → `srvctl domain ws-proxy <alan> on` → `srvctl domain ws-proxy <alan> status` → gerekirse `srvctl domain nginx-audit <alan>`.
+Geri alma: `srvctl domain ws-proxy <alan> off` (ortak `conf.d/srvctl-ws.conf` zararsızdır, kalır).
+
+**Artık riskler** (kabul edilen, tespit edilen; önleme yok ya da başka işin konusu):
+
+* **WS-1** — `CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:C/C:L/I:N/A:L` **5.2**. Kiracı kendi `board.sock`'unun yerine başka bir yola sembolik bağ koyarsa nginx'in `connect()`'i bağı izler ve istek başka alanın soketine yönlenir
+  (PR:L kiracı yazma yetkisi, S:C etki başka alanın süreci, A:L başka alanın WebSocket süreci gereksiz yük alır). Etkilenen soket kümesi www-data'nın bağlanabildiği her unix akış soketidir; nginx 1.28.0'da ölçüldü: HTTP konuşmayan bir süreç
+  bağlanır bağlanmaz bayt basarsa nginx `upstream sent no valid HTTP/1.0 header` kaydeder ama baytları istemciye HTTP/0.9 olarak aktarır (Upgrade'li ve Upgrade'siz GET'te), C:L bundandır. Önleme yalnız systemd soket etkinleştirmesi
+  (uygulama değişikliği, ayrı iş); `status`, `on` ve `security audit` bağı tespit eder (`shared/ws` ve `board.sock` için `lstat`).
+* **WS-2** — `CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N` **3.3**. Üst süreç 502 verdiğinde (worker çalışmıyor) nginx `error.log`'a istek satırını (`?token=…` sorgusu dahil) yazar; `error_log` bilerek tanımlanmaz, satır alanın
+  vhost `error.log`'una düşer (PR:L: günlük dizini `root:web_<sname>` 750, dosya 640 `root:web_<sname>`; grup üyeleri okuyabilir, aynı grup belirteci zaten üretebildiği için ek sızıntı yoktur).
+* **WS-3** — `CVSS:3.1/AV:L/AC:L/PR:H/UI:N/S:U/C:L/I:N/A:N` **2.3**. Aynı sorgu dizesi ModSecurity denetim günlüğünde kalabilir (WAF açıksa).
+* **WS-4** — `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:N/I:N/A:L` **3.1**. `real_ip_header CF-Connecting-IP` yoksa `limit_conn` anahtarı istemci değil Cloudflare IP'sidir; bir istemcinin açtığı bağlantılar başkalarının bütçesini tüketir
+  (`on` ve `security audit` uyarır).
+* **WS-5** — `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:N/I:N/A:L` **3.1**. `strict` hız profilinde bağlantı/IP sınırı 20'dir; konum düzeyi `limit_conn conn_per_ip 20` onu gevşetmez ama 20 WebSocket bağlantısı IP'nin bütün bütçesini tüketir
+  ve aynı IP'den normal sayfa istekleri `503` alabilir.
+
 ### Kullanıcı Yönetimi (RBAC + 2FA)
 ```bash
 sudo srvctl user add ali --role=developer      # admin | developer | viewer
@@ -1332,10 +1372,11 @@ sudo srvctl changelog search DEPLOY
 
 Kökün açtığı günlükler kiracının yazabildiği `<alan>/logs/` dizininde değil, kiracı ağacının dışındaki `/var/log/srvctl/<alan>/` altında tutulur; kök, kiracının yazabildiği bir yolu açmaz.
 
-- **Burada olanlar:** nginx `access.log` ve `error.log`; izole FPM biriminin ana süreç günlüğü `php-fpm-master.log`; havuzun `php-access.log` ve `php-slow.log` dosyaları. Alan dizini root sahipli, grubu alanın web kullanıcısı, `750`; üstteki `/var/log/srvctl` dizini root sahipli `751`.
+- **Burada olanlar:** nginx `access.log` ve `error.log`; izole FPM biriminin ana süreç günlüğü `php-fpm-master.log`; havuzun `php-access.log` dosyası. Alan dizini root sahipli, grubu alanın web kullanıcısı, `750`; üstteki `/var/log/srvctl` dizini root sahipli `751`.
 - **Alanın `logs/` dizininde kalanlar:** web kullanıcısının yazdığı `php-error.log` ve `php-mail.log`.
 - **Taşıma:** `sudo srvctl domain repair <alan>` günlük dizinini kurar, vhost'taki `access_log`/`error_log` yollarını yeni dizine çevirir ve logrotate dosyasını yeniden üretir; FPM yapılandırması `repair`'in FPM adımında şablondan yeniden yazılır (AppArmor profili yüklenemezse o adım atlanır). Kiracı dizinindeki eski günlüklere dokunmaz. Günlük dizini önceden varsa ve kök-yalnız değilse (başka sahip, grup/diğer yazılabilir, sembolik bağ) dizini sahiplenmez, FPM'e dokunmadan hata ile çıkar.
 - **Denetim:** `sudo srvctl security audit`, kök günlük yollarından biri kiracı ağacını gösteriyorsa ya da yapılandırma okunamıyorsa FAIL verir ve `domain repair` önerir.
+- **Yavaş-istek günlüğü kapalı:** havuz şablonunda `request_slowlog_timeout = 0`, bu yüzden `php-slow.log` yazılmaz. İzleyici `ptrace` ister; FPM birimi `SystemCallFilter` ile `ptrace`'i yasaklar, açık olsaydı süreyi aşan her istek FPM ana sürecini SIGSYS ile öldürürdü (site 502). `srvctl security audit` etkin havuzda süre 0'dan farklıysa ve birim `ptrace`'i yasaklıyorsa FAIL verir; per-domain `.ini` bu havuz yönergesini açamaz (yalnız `php_admin_value[...]` üretir).
 - **Okuma:** `sudo srvctl monitor traffic <alan>` `/var/log/srvctl/<alan>/access.log` dosyasını okur; günlük dizini ya da dosya sembolik bağsa reddeder.
 
 ---

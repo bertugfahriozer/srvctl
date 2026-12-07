@@ -26,7 +26,7 @@ _srvctl_completions() {
     # 2. seviye — alt komutlar
     case "${COMP_WORDS[1]}" in
         domain)
-            local domain_cmds="add remove list info clone suspend unsuspend php-switch resources reload ini nginx nginx-audit fm-auth fm-up origin-lock fm-root open-basedir staging migrate rate-limit framework repair bootid-restore worker scheduler"
+            local domain_cmds="add remove list info clone suspend unsuspend php-switch resources reload ini nginx nginx-audit fm-auth fm-up origin-lock ws-proxy fm-root open-basedir staging migrate rate-limit framework repair bootid-restore worker scheduler"
             if [[ ${COMP_CWORD} -eq 2 ]]; then
                 COMPREPLY=($(compgen -W "$domain_cmds" -- "$cur"))
             elif [[ ${COMP_CWORD} -eq 3 ]]; then
@@ -42,11 +42,11 @@ _srvctl_completions() {
                 COMPREPLY=($(compgen -W "on off status" -- "$cur"))
             elif [[ ${COMP_CWORD} -ge 5 && "${COMP_WORDS[2]}" == "fm-auth" ]]; then
                 COMPREPLY=($(compgen -W "--script= --region= --force --dry --emergency" -- "$cur"))
-            elif [[ ${COMP_CWORD} -eq 4 && ( "${COMP_WORDS[2]}" == "fm-up" || "${COMP_WORDS[2]}" == "origin-lock" ) ]]; then
+            elif [[ ${COMP_CWORD} -eq 4 && ( "${COMP_WORDS[2]}" == "fm-up" || "${COMP_WORDS[2]}" == "origin-lock" || "${COMP_WORDS[2]}" == "ws-proxy" ) ]]; then
                 COMPREPLY=($(compgen -W "on off status" -- "$cur"))
             elif [[ ${COMP_CWORD} -ge 5 && "${COMP_WORDS[2]}" == "fm-up" ]]; then
                 COMPREPLY=($(compgen -W "--host= --origin= --adopt-cert --dry --purge-cert" -- "$cur"))
-            elif [[ ${COMP_CWORD} -ge 5 && "${COMP_WORDS[2]}" == "origin-lock" ]]; then
+            elif [[ ${COMP_CWORD} -ge 5 && ( "${COMP_WORDS[2]}" == "origin-lock" || "${COMP_WORDS[2]}" == "ws-proxy" ) ]]; then
                 COMPREPLY=($(compgen -W "--dry" -- "$cur"))
             elif [[ ${COMP_CWORD} -ge 4 && "${COMP_WORDS[2]}" == "nginx-audit" ]]; then
                 COMPREPLY=($(compgen -W "--quarantine" -- "$cur"))
