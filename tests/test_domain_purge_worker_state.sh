@@ -25,6 +25,8 @@ export WEB_ROOT="$(mktemp -d)"
 export SRVCTL_SYSTEMD_DIR="$(mktemp -d)"
 export SRVCTL_FPM_DIR="$(mktemp -d)"
 export SRVCTL_STATE_DIR="$(mktemp -d)"
+SRVCTL_COMPOSER_HOME_ROOT="$(mktemp -d)"
+export SRVCTL_COMPOSER_HOME_ROOT
 source "${REPO_ROOT}/tests/lib.sh"
 source "${REPO_ROOT}/lib/core.sh"
 log_action() { :; }
@@ -48,7 +50,7 @@ source "${REPO_ROOT}/lib/domain.sh"
 
 if ! declare -F _domain_purge_resources >/dev/null 2>&1; then
     echo "  SKIP: _domain_purge_resources henüz yok"
-    rm -rf "$WEB_ROOT" "$SRVCTL_SYSTEMD_DIR" "$SRVCTL_FPM_DIR" "$SRVCTL_STATE_DIR"
+    rm -rf "$WEB_ROOT" "$SRVCTL_SYSTEMD_DIR" "$SRVCTL_FPM_DIR" "$SRVCTL_STATE_DIR" "$SRVCTL_COMPOSER_HOME_ROOT"
     test_summary
     exit 0
 fi
@@ -80,6 +82,9 @@ mkdir -p "${SRVCTL_SYSTEMD_DIR}/multi-user.target.wants"
 mkdir -p "${SRVCTL_STATE_DIR}/${d}"
 : > "${SRVCTL_STATE_DIR}/${d}/hardened"
 
+# ═══ Fixture: composer ev dizini (alan dizininin dışında; başka alanın dizini kalmalı) ═══
+mkdir -p "${SRVCTL_COMPOSER_HOME_ROOT}/${sname}/cache" "${SRVCTL_COMPOSER_HOME_ROOT}/baska_com"
+
 # ═══ Fixture: dosya ağacı ═══
 mkdir -p "${WEB_ROOT}/${d}/public_html" "${WEB_ROOT}/${d}/releases/20260101_000000"
 : > "${WEB_ROOT}/${d}/.credentials"
@@ -95,6 +100,8 @@ assert_eq "$(ex "${SRVCTL_FPM_DIR}/${sname}.conf")"                            y
 assert_eq "$(ex "${SRVCTL_SYSTEMD_DIR}/srvctl-${sname}.slice")"                yok "cgroups slice dosyası silindi"
 assert_eq "$(ex "${SRVCTL_STATE_DIR}/${d}")"                                   yok "SRVCTL_STATE_DIR/<domain> silindi (H2 regresyonu — eskiden öksüz kalıyordu)"
 assert_eq "$(ex "${WEB_ROOT}/${d}")"                                           yok "dosya ağacı (WEB_ROOT/<domain>) tamamen silindi"
+assert_eq "$(ex "${SRVCTL_COMPOSER_HOME_ROOT}/${sname}")"                      yok "composer ev dizini (alan dizininin dışında) silindi"
+assert_eq "$(ex "${SRVCTL_COMPOSER_HOME_ROOT}/baska_com")"                     var "başka alanın composer ev dizinine dokunulmadı"
 
 # ── systemctl'e GERÇEKTEN devredilen (disable/stop/daemon-reload) komutlar ──
 log="$(cat "$systemctl_log")"
@@ -148,5 +155,24 @@ _chroot_bootid_umount() { return 0; }
 _domain_purge_resources "$d3" "8.3" "0" "0" >/dev/null 2>&1
 assert_eq "$(ex "${WEB_ROOT}/${d3}")" yok "release başarılı: alan dizini silindi"
 
-rm -rf "$WEB_ROOT" "$SRVCTL_SYSTEMD_DIR" "$SRVCTL_FPM_DIR" "$SRVCTL_STATE_DIR"
+# ═══════════════════════════════════════════════════════════════
+# Composer ev dizini (<SRVCTL_COMPOSER_HOME_ROOT>/<sname>) dışarıdaki bir
+# dizine sembolik bağ ise purge YALNIZ bağı siler; hedefteki dosya yerinde kalır.
+# ═══════════════════════════════════════════════════════════════
+d4="composerlink.com"
+sname4=$(safe_name "$d4")
+real_composer="$(mktemp -d)"
+: > "${real_composer}/onemli_composer_dosya"
+ln -s "$real_composer" "${SRVCTL_COMPOSER_HOME_ROOT}/${sname4}"
+
+_domain_purge_resources "$d4" "8.3" "0" "0" >/dev/null 2>&1
+
+lnk() { [[ -L "$1" ]] && echo var || echo yok; }
+assert_eq "$(lnk "${SRVCTL_COMPOSER_HOME_ROOT}/${sname4}")" yok "composer ev dizini bağı silindi"
+assert_eq "$(ex "${real_composer}/onemli_composer_dosya")" var "bağın hedefindeki dosya yerinde kaldı (rm -rf bağı izlemedi)"
+assert_eq "$(ex "${real_composer}")" var "bağın hedef dizini silinmedi"
+
+rm -rf "$real_composer"
+
+rm -rf "$WEB_ROOT" "$SRVCTL_SYSTEMD_DIR" "$SRVCTL_FPM_DIR" "$SRVCTL_STATE_DIR" "$SRVCTL_COMPOSER_HOME_ROOT"
 test_summary
