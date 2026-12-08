@@ -9,6 +9,7 @@ SRVCTL_CONF="${SRVCTL_ROOT}/conf/srvctl.conf"
 SRVCTL_LOG="${SRVCTL_ROOT}/logs/srvctl.log"
 SRVCTL_TEMPLATES="${SRVCTL_ROOT}/templates"
 SRVCTL_DOMAIN_LOG_ROOT="${SRVCTL_DOMAIN_LOG_ROOT:-/var/log/srvctl}"
+SRVCTL_COMPOSER_HOME_ROOT="${SRVCTL_COMPOSER_HOME_ROOT:-/var/cache/srvctl/composer}"
 # Release kimliği biçimi (TEK KAYNAK): deploy `date +%Y%m%d_%H%M%S` + `_deploy_rand_suffix` üretir;
 # _deploy_is_release_id (deploy.sh) ve harden-fs bağ kabulü (domain.sh) bunu kullanır.
 [[ -n "${_DEPLOY_RELEASE_ID_RE:-}" ]] || readonly _DEPLOY_RELEASE_ID_RE='^([0-9]{4})([0-9]{2})([0-9]{2})_([0-9]{2})([0-9]{2})([0-9]{2})(_[0-9a-f]{6})?$'

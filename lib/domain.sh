@@ -4285,6 +4285,7 @@ _domain_purge_resources() {
         rm -rf -- "$base"
     fi
     rm -rf -- "${SRVCTL_STATE_DIR:-/nonexistent}/${domain}" 2>/dev/null || true
+    rm -rf -- "${SRVCTL_COMPOSER_HOME_ROOT:?}/${sname:?}" 2>/dev/null || true
 
     # 13. Linux kullanıcısı
     userdel "${web_user}" >/dev/null 2>&1 || true

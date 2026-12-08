@@ -2015,6 +2015,47 @@ _deploy_composer_install() {
     success "Composer paketleri yüklendi (PHP ${php_version})"
 }
 
+# Composer ev dizini: ${SRVCTL_COMPOSER_HOME_ROOT}/<sname>. composer web_user olarak koşar; evi web grubunun
+# (deployer, www-data) yazabildiği bir dizinde olursa (eski ev alanın tmp/ dizini altındaydı: 770, yapışkan
+# bit yok) yapılandırma/eklentisi önceden hazırlanabilir. Ebeveyn (/var/cache) yalnız denetlenir, değiştirilmez;
+# üst iki dizin kök-yalnız denetiminden sonra 711'e çekilir; alt dizin web_user:web_user 700 yalnız oluşturulur
+# ve doğrulanır, var olan alt dizin sessizce düzeltilmez.
+# Başarıda yolu stdout'a yazar; başarısızlıkta 1 döner ve stdout'a hiçbir şey yazmaz.
+_deploy_composer_home() {
+    local sname="$1" web_user="$2"
+    local root="$SRVCTL_COMPOSER_HOME_ROOT"
+    local leaf="${root}/${sname}" top="${root%/*}" d
+    local parent="${top%/*}"
+
+    if _domain_fs_path_has_symlink "$top" "$leaf"; then
+        security_event "Composer ev dizini REDDEDİLDİ: '${top}', '${root}' ya da '${leaf}' sembolik bağ"
+        return 1
+    fi
+    if ! _dir_root_only "$parent"; then
+        security_event "Composer ev dizini REDDEDİLDİ: ebeveyn '${parent}' yok ya da kök sahipli ve grup/diğer yazılamaz dizin değil"
+        return 1
+    fi
+    for d in "$top" "$root"; do
+        if [[ -e "$d" ]] && ! _dir_root_only "$d"; then
+            security_event "Composer ev dizini REDDEDİLDİ: '${d}' dizin, kök sahipli ve grup/diğer yazılamaz değil"
+            return 1
+        fi
+        secure_dir "$d" 711 || return 1
+    done
+    if [[ ! -e "$leaf" ]]; then
+        mkdir -m 700 -- "$leaf" && chown -h "${web_user}:${web_user}" "$leaf" || {
+            rmdir -- "$leaf" 2>/dev/null
+            security_event "Composer ev dizini KURULAMADI: '${leaf}' (${web_user}:${web_user} 700)"
+            return 1
+        }
+    fi
+    if [[ ! -d "$leaf" || "$(_stat_owner "$leaf")" != "$web_user" || "$(_stat_mode "$leaf")" != "700" ]]; then
+        security_event "Composer ev dizini REDDEDİLDİ: '${leaf}' ${web_user} sahipli 700 dizin değil — sessizce düzeltilmez, inceleyin"
+        return 1
+    fi
+    printf '%s' "$leaf"
+}
+
 # ───────────────────────────────────────────────────────────────
 #  deploy <domain> [branch] [--dry-run]
 # ───────────────────────────────────────────────────────────────
@@ -2400,7 +2441,10 @@ _deploy_run() {
     #    (bkz. o fonksiyonun yorumu: kök-neden, VM bulgusu, shim düşüş yolu).
     step "4/9" "Composer install (kullanıcı: ${web_user}, PHP: ${php_version})..."
     if [[ -f "${release_dir}/composer.json" ]]; then
-        _deploy_composer_install "$release_dir" "$web_user" "$php_bin" "$php_version" "$domain" "${base}/tmp/composer" "$FRAMEWORK"
+        local composer_home=""
+        composer_home=$(_deploy_composer_home "$sname" "$web_user") \
+            || security_error "DEPLOY REDDEDİLDİ (${domain}): composer ev dizini güvenli biçimde hazırlanamadı (gerekçe yukarıdaki 'GÜVENLİK OLAYI' satırında) — composer çalıştırılmadı, release canlıya alınmadı: ${release_dir}"
+        _deploy_composer_install "$release_dir" "$web_user" "$php_bin" "$php_version" "$domain" "$composer_home" "$FRAMEWORK"
     else
         info "composer.json yok — atlanıyor"
     fi
