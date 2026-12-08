@@ -24,6 +24,8 @@ CALLS="${WORK}/calls.log"; : > "$CALLS"
 # shellcheck disable=SC2329
 log_action() { :; }
 # shellcheck disable=SC2329
+_deploy_lock() { :; }
+# shellcheck disable=SC2329
 header() { :; }
 # shellcheck disable=SC2329
 step() { :; }

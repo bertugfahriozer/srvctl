@@ -147,7 +147,11 @@ sudo srvctl security harden-fpm <domain> --apply --all  # Uygula | tüm domain'l
 > satırını atlar (`--revert` dahil; kontrol dosyası/chroot dizini bağıysa reddeder), web
 > sahipli satırların modunu web kullanıcısı kimliğiyle (`runuser`) değiştirir ve chroot
 > `etc/lib/lib64/usr` altındaki grup/diğer yazma bitlerini ile ACL'leri temizler.
-> `write_meta` alan dizini kök sahipli/grup-diğer yazılamaz değilse ya da `.srvctl-meta`
+> `releases/` düğümü `root:root 751`'dir (altındaki release'ler web kullanıcısında kalır; `harden-fs` onlara dokunmaz, yalnız
+> 'diğer' biti açık olanın modundan `o-rwx` düşer, bağ/dosya girdilerini bildirir): deploy kökü yeni release'i orada açar (yeni `releases/` 751 doğar; yeni release dizini 'diğer'e kapalı 750 doğar ve grubu web kullanıcısı olur, izinler adım 3'te tamamlanır).
+> `deploy`/`rollback`, `releases/` kök-yalnız değilse ya da 'diğer' için `x` biti yoksa (750/700), `deploy prune --apply` kök-yalnız değilse
+> hiçbir şeye dokunmadan reddedilir (`harden-fs --apply` önce). `harden-fs --apply/--revert` alanın deploy kilidini alır (beklemez: deploy ya da
+> cron işi tutuyorsa reddedilir; `flock` yoksa da reddeder). `write_meta` alan dizini kök sahipli/grup-diğer yazılamaz değilse ya da `.srvctl-meta`
 > bağsa reddeder (önce `harden-fs --apply`). `domain add/repair/php-switch` chroot kopyası, hedef
 > zincirinde bağ, sert bağ ya da kiracının yazabildiği dizin varsa reddeder. Redis admin
 > parolası (`ACL LOAD`, sürüm okuma, yedek `BGSAVE`) yalnız 127.0.0.1:6379'u dinleyen tek

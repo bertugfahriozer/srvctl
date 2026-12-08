@@ -25,6 +25,8 @@ FAKE_W_BASE=""
 # shellcheck disable=SC2329
 log_action() { :; }
 # shellcheck disable=SC2329
+_deploy_lock() { :; }
+# shellcheck disable=SC2329
 chown() { printf 'chown %s\n' "$*" >> "$CALLS"; return 0; }
 # shellcheck disable=SC2329
 chmod() { printf 'chmod %s\n' "$*" >> "$CALLS"; return 0; }

@@ -159,6 +159,9 @@ git() {
 # başarısız olurdu (root gerektirir); no-op'a indirgenir (fonksiyonel etkisi
 # YOK — release zaten test kullanıcısına ait).
 chown() { return 0; }
+# Release dizininin grubu web_user yapılır (adım 1): sahte web_user grubu da yok.
+# shellcheck disable=SC2329
+chgrp() { return 0; }
 
 # systemctl — reload/restart/list-units HEPSİ başarıyla döner, list-units
 # BOŞ çıktı verir (hiç unit yok varsayımı; _deploy_reload_fpm bu durumda
@@ -186,7 +189,7 @@ assert_contains "$out_run" "HEALTH_OK_CODES" \
 assert_contains "$out_run" "KABUL EDİLEN kod olarak yapılandırılmış" \
     "TAM ZİNCİR çıktısı 401'in bu domain için ÖZEL kabul edildiğini AÇIKÇA söylüyor"
 
-unset -f git chown systemctl
+unset -f git chown chgrp systemctl
 rm -rf "$FAKE_BIN_DIR"
 
 rm -rf "$WEB_ROOT" "$SRVCTL_STATE_DIR"

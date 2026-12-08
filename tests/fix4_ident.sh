@@ -80,6 +80,12 @@ EOF
 _log chown "$@"
 exit 0
 EOF
+    cat > "${IDENT_STUBS}/chgrp" <<'EOF'
+#!/bin/bash
+. "${IDENT_STUBS}/_ortak"
+_log chgrp "$@"
+exit 0
+EOF
     cat > "${IDENT_STUBS}/runuser" <<'EOF'
 #!/bin/bash
 . "${IDENT_STUBS}/_ortak"
@@ -102,7 +108,7 @@ dest="${!#}"
 : > "${dest}/public/index.php"
 : > "${dest}/writable/cache/x.txt"
 EOF
-    for c in rm mv mkdir mktemp ln cp touch chmod chown runuser git; do
+    for c in rm mv mkdir mktemp ln cp touch chmod chown chgrp runuser git; do
         /bin/chmod +x "${IDENT_STUBS}/${c}"
     done
     export PATH="${IDENT_STUBS}:${PATH}"
