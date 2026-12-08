@@ -41,11 +41,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEPLOY_LIB="${REPO_ROOT}/lib/deploy.sh"
 source "${REPO_ROOT}/tests/lib.sh"
 
-# ── (2) Statik güvenlik ağı: kod hâlâ 'mkdir -- "$release_dir"' mi? ──
-# (tam olarak bu biçimde: '--' VAR, '-p' YOK — aksi halde EEXIST korumasız kalır)
-mkdir_line=$(grep -nE 'mkdir[[:space:]]+--[[:space:]]+"\$release_dir"' "$DEPLOY_LIB" | head -1)
-assert_contains "$mkdir_line" 'mkdir -- "$release_dir"' \
-    "lib/deploy.sh hâlâ parolasız+non-recursive 'mkdir -- \"\$release_dir\"' kullanıyor (K2 guard'ı yerinde)"
+# ── (2) Statik güvenlik ağı: kod hâlâ 'mkdir -m 750 -- "$release_dir"' mi? ──
+# (tam olarak bu biçimde: '--' VAR, '-p' YOK, mod 750 — aksi halde EEXIST korumasız ya da dizin 'diğer'e açık doğar)
+mkdir_line=$(grep -nE 'mkdir[[:space:]]+-m[[:space:]]+750[[:space:]]+--[[:space:]]+"\$release_dir"' "$DEPLOY_LIB" | head -1)
+assert_contains "$mkdir_line" 'mkdir -m 750 -- "$release_dir"' \
+    "lib/deploy.sh hâlâ parolasız+non-recursive 'mkdir -m 750 -- \"\$release_dir\"' kullanıyor (K2 guard'ı yerinde)"
 mkdir_line_no_p=$(grep -E 'mkdir[[:space:]]+-p[[:space:]]+--[[:space:]]+"\$release_dir"' "$DEPLOY_LIB" || true)
 assert_eq "$mkdir_line_no_p" "" "K2 guard'ı '-p' İLE ZAYIFLATILMAMIŞ (mkdir -p var olan symlink'te sessizce başarılı olurdu)"
 
@@ -59,7 +59,7 @@ ln -s "$victim" "$release_dir"          # saldırganın önceden yerleştirdiği
 
 # lib/deploy.sh'ın KULLANDIĞI TAM komut (elle kopyalanmadı, yukarıda statik
 # olarak doğrulandı) — burada release_dir'e karşı ÇALIŞTIRILIYOR:
-mkdir -- "$release_dir" 2>/dev/null
+mkdir -m 750 -- "$release_dir" 2>/dev/null
 rc=$?
 
 assert_eq "$rc" "1" "K2: 'mkdir -- ...' symlink hedefte EEXIST (rc≠0) ile reddedildi"
@@ -78,7 +78,7 @@ assert_eq "$(_is_empty_dir "$victim")" "bos" \
 dangling_target="${work}/hic_var_olmayan_yol"
 dangling_release="${work}/var/www/example.com/releases/20260116_000000_d4e5f6"
 ln -s "$dangling_target" "$dangling_release"
-mkdir -- "$dangling_release" 2>/dev/null
+mkdir -m 750 -- "$dangling_release" 2>/dev/null
 rc2=$?
 assert_eq "$rc2" "1" "K2: dangling symlink hedefte de EEXIST ile reddedildi"
 assert_eq "$(_is_symlink "$dangling_release")" "evet" "K2: dangling symlink DEĞİŞTİRİLMEDİ"

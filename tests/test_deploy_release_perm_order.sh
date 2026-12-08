@@ -2,6 +2,8 @@
 # Adım B: _deploy_run adım 3 — kök, yeni release ağacı hâlâ KENDİSİNE aitken özyineler; 'chown -Rh <web>' EN SON gelir.
 #  Sıra: chmod -R 750 -> setfacl -R -P -m -> setfacl -R -P -d -m -> chown -Rh. chown'dan sonra release ağacında kök özyinelemesi yok;
 #  web kullanıcısına düşülen adımlar (privdrop) chown'dan SONRA gelir (release'e yazabilsinler).
+# Adım 1: release dizini 'mkdir -m 750' ile 'diğer'e kapalı doğar, 'chgrp -h' ile grubu web_user olur — git clone'dan ÖNCE; adım 3'ten önce
+#  web kimliği release ağacını yalnız okur (grup biti yeter); mkdir/chgrp hatasında deploy durur ve yarım dizin kalmaz.
 # Kök yok: kimlik izleme tests/fix4_ident.sh (taklit chmod/chown/runuser/git ... + bu testte setfacl); çağrılar $IDENT_LOG'a yazılır.
 set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -103,6 +105,88 @@ first_w="$(ident_line ROOT runuser "-u web_ord_test --")"
 assert_eq "$([[ "$first_w" -ge 1 ]] && echo var || echo yok)" "var" "web kullanıcısına düşülen adım koştu"
 assert_eq "$([[ "$l_chown" -lt "$first_w" ]] && echo once || echo sonra)" "once" "ilk privdrop adımı chown -Rh'den SONRA (${l_chown}<${first_w})"
 assert_eq "$(ident_n ROOT chmod "-R 770 ")" "0" "kök chmod -R 770 çağırmadı (shared/<alt> W kimliğiyle)"
+
+echo "== adım 1: release dizini 'diğer'e kapalı (750) doğar, grubu web_user olur — git clone'dan ÖNCE =="
+# ident git taklidi + clone ANINDAKİ hedef dizin modu (git clone dizin modunu değiştirmez; ölçüm: clone öncesi mod).
+cat > "${IDENT_STUBS}/git" <<'EOF'
+#!/bin/bash
+. "${IDENT_STUBS}/_ortak"
+_log git "$@"
+[[ "${1:-}" == clone ]] || exit 0
+dest="${!#}"
+{ stat -c '%a' "$dest" 2>/dev/null || stat -f '%Lp' "$dest"; } >> "${WORK}/clone-mode.log"
+/bin/mkdir -p "${dest}/.git" "${dest}/public" "${dest}/writable/cache"
+: > "${dest}/spark"
+: > "${dest}/.git/config"
+: > "${dest}/public/index.php"
+: > "${dest}/writable/cache/x.txt"
+EOF
+/bin/chmod +x "${IDENT_STUBS}/git"
+: > "${WORK}/clone-mode.log"
+ident_reset
+( set +u; _deploy_run ord.test --dry-run ) > "${WORK}/.cikti" 2>&1 <<< "https://example.invalid/r.git"; rc=$?
+assert_eq "$rc" "0" "dry-run deploy başarılı (dry-run da aynı mkdir/chgrp yolunu kullanır)"
+l_mkdir="$(ident_line ROOT mkdir "-m 750 -- ${rel}")"
+l_chgrp="$(ident_line ROOT chgrp "-h -- web_ord_test ${rel}")"
+l_clone="$(ident_line ROOT git "clone")"
+assert_eq "$([[ "$l_mkdir" -ge 1 ]] && echo var || echo yok)" "var" "kök 'mkdir -m 750 -- <release>' çağrıldı"
+assert_eq "$([[ "$l_chgrp" -ge 1 ]] && echo var || echo yok)" "var" "kök 'chgrp -h -- web_ord_test <release>' çağrıldı (bağ izlemeden)"
+assert_eq "$([[ "$l_mkdir" -lt "$l_chgrp" && "$l_chgrp" -lt "$l_clone" ]] && echo sira || echo bozuk)" "sira" "sıra: mkdir -m 750 < chgrp -h < git clone (${l_mkdir}<${l_chgrp}<${l_clone})"
+assert_eq "$(cat "${WORK}/clone-mode.log")" "750" "git clone anında hedef dizin modu 750 ('diğer' kapalı)"
+assert_eq "$(ident_line ROOT mkdir "${rel}")" "$l_mkdir" "release yoluna ilk dokunan mkdir, '-m 750' çağrısı (umask'a bağlı modsuz mkdir yok)"
+assert_eq "$(ident_n ROOT chown "-Rh web_ord_test:web_ord_test ${rel}")" "1" "adım 3 değişmedi: tek chown -Rh web:web"
+
+echo "== adım 3'ten ÖNCE web kimliğine düşülen adımlar release ağacını YALNIZ okur =="
+b2="${WEB_ROOT}/ord2.test"
+mkdir -p "${b2}/releases" "${b2}/shared" "${b2}/tmp" "${b2}/public_html"
+command chmod 755 "$b2"; command chmod 751 "${b2}/releases"
+printf 'https://example.invalid/r.git\n' > "${b2}/.deploy-repo"
+rel2="${b2}/releases/"
+ident_reset
+( set +u; _deploy_run ord2.test --dry-run ) > "${WORK}/.cikti" 2>&1 <<< "https://example.invalid/r.git"; rc=$?
+assert_eq "$rc" "0" "shared/writable yokken dry-run başarılı (bootstrap kopyası yolu)"
+l_chown2="$(ident_line ROOT chown "-Rh web_ord2_test:web_ord2_test ${rel2}")"
+assert_eq "$([[ "$(ident_n W cp "-r -P -- ${rel2}")" -ge 1 ]] && echo var || echo yok)" "var" "web kimliği release'den shared/'a 'cp -r -P' ile OKUDU (grup biti yolu)"
+pre_w=0 i=0
+while IFS= read -r line; do
+    i=$((i + 1))
+    [[ "$i" -lt "$l_chown2" && "$line" == *"${rel2}"* ]] || continue
+    case "$line" in W\|mkdir\|*|W\|rm\|*|W\|mv\|*|W\|ln\|*|W\|touch\|*|W\|chmod\|*) pre_w=$((pre_w + 1)) ;; esac
+done < "$IDENT_LOG"
+assert_eq "$pre_w" "0" "chown -Rh'den önce web kimliği release ağacında mkdir/rm/mv/ln/touch/chmod yapmadı (yalnız okuma)"
+
+echo "== mkdir / chgrp hatasında deploy durur, yarım dizin kalmaz =="
+cat > "${IDENT_STUBS}/chgrp" <<'EOF'
+#!/bin/bash
+. "${IDENT_STUBS}/_ortak"
+_log chgrp "$@"
+echo "chgrp: invalid group" >&2
+exit 1
+EOF
+/bin/chmod +x "${IDENT_STUBS}/chgrp"
+ident_reset
+( set +u; _deploy_run ord.test --dry-run ) > "${WORK}/.cikti" 2>&1 <<< "https://example.invalid/r.git"; rc=$?
+assert_eq "$([[ "$rc" != 0 ]] && echo red || echo gecti)" "red" "chgrp başarısız: deploy sıfır olmayan çıkışla durdu"
+assert_contains "$(cat "${WORK}/.cikti")" "Release dizininin grubu web_ord_test yapılamadı" "chgrp başarısız: açık ileti"
+assert_contains "$(cat "${WORK}/.cikti")" "Başarısız release diskten kaldırıldı" "chgrp başarısız: EXIT tuzağı dizini kaldırdı"
+assert_eq "$(tree_count "${b}/releases")" "0" "chgrp başarısız: releases/ altında yarım dizin kalmadı"
+assert_eq "$(ident_n ROOT git "clone")" "0" "chgrp başarısız: git clone çalışmadı"
+assert_eq "$(ident_n ROOT chown "-Rh ")" "0" "chgrp başarısız: adım 3'e geçilmedi"
+cat > "${IDENT_STUBS}/mkdir" <<'EOF'
+#!/bin/bash
+. "${IDENT_STUBS}/_ortak"
+_log mkdir "$@"
+[[ "${1:-}" == -m && "${2:-}" == 750 ]] && { echo "mkdir: cannot create directory: File exists" >&2; exit 1; }
+exec /bin/mkdir "$@"
+EOF
+/bin/chmod +x "${IDENT_STUBS}/mkdir"
+ident_reset
+( set +u; _deploy_run ord.test --dry-run ) > "${WORK}/.cikti" 2>&1 <<< "https://example.invalid/r.git"; rc=$?
+assert_eq "$([[ "$rc" != 0 ]] && echo red || echo gecti)" "red" "mkdir başarısız: deploy sıfır olmayan çıkışla durdu"
+assert_contains "$(cat "${WORK}/.cikti")" "Release dizini oluşturulamadı" "mkdir başarısız: açık ileti"
+assert_eq "$(tree_count "${b}/releases")" "0" "mkdir başarısız: releases/ altında dizin oluşmadı"
+assert_eq "$(ident_n ROOT chgrp "")" "0" "mkdir başarısız: chgrp'ye geçilmedi"
+assert_eq "$(ident_n ROOT git "clone")" "0" "mkdir başarısız: git clone çalışmadı"
 
 command rm -rf "$WORK"
 test_summary

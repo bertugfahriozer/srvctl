@@ -5,6 +5,7 @@
 #     '--all' her alanı kendi kilidiyle işler (yalnız kilitli alan başarısız sayılır)
 #  B  GERÇEK deploy kilidi (flock, deploy ile aynı dosya): tutulurken apply/revert RED, dry geçer, bırakınca geçer;
 #     harden-fs kilidi tutarken deploy REDDEDİLİR (iki yön)
+#  C  'flock' komutu yok: _deploy_lock kilitsiz uyarıp geçer, harden-fs geçmez; apply/revert açık iletiyle durur, _deploy_lock'a gidilmez
 # Kök yok: kimlik ayrımı tests/fix4_ident.sh (chown/runuser PATH taklidi, yalnız KAYDEDİLİR).
 set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,6 +45,9 @@ _deploy_lock() {
     printf '%s|rec=%s|chown=%s\n' "$1" "$([[ -e "${SRVCTL_STATE_DIR}/$1/fs-before" ]] && echo var || echo yok)" "$(ident_n ROOT chown "${WEB_ROOT}/$1")" >> "$LOCKLOG"
     case " ${LOCK_BUSY} " in *" $1 "*) error "Bu domain için bir deploy zaten çalışıyor: $1" ;; esac
 }
+# A bölümünde 'flock' varlığı taklit edilir (macOS'ta yok); C bölümü yokluğu, B bölümü gerçeğini sınar.
+# shellcheck disable=SC2329
+flock() { :; }
 _mkdom() { # alan => alan iskeleti (alan dizini kök-yalnız, web yaprakları + chroot dizinleri)
     local d="${WEB_ROOT}/$1"
     mkdir -p "$d"/{public_html,private/writable,logs,tmp,sessions,releases,dev,etc,lib,lib64,usr}
@@ -116,6 +120,33 @@ assert_eq "$([[ -f "${SRVCTL_STATE_DIR}/all1.test/hardened" && -f "${SRVCTL_STAT
 assert_eq "$([[ -e "${SRVCTL_STATE_DIR}/all2.test" ]] && echo var || echo yok)" "yok" "kilitli alana dokunulmadı"
 LOCK_BUSY=""
 WEB_ROOT="${WORK}/www"; export WEB_ROOT
+
+echo "== C 'flock' YOK => --apply/--revert REDDEDİLİR (kilitsiz sürmez); _deploy_lock'a hiç gidilmez =="
+mkdir -p "${WORK}/nof"           # PATH'te yalnız kimlik taklitleri + bu boş dizin: gerçek flock görünmez
+_mkdom nof1.test; ident_reset; : > "$LOCKLOG"
+# Kilit adımı geçilirse (gerileme) ilk durum değişikliğinde nöbetçi iletiyle çıkılır: kısıtlı PATH'te ileri gitmeye çalışıp takılmaz.
+# shellcheck disable=SC2329
+( unset -f flock; secure_dir() { echo "KİLİTSİZ DEVAM"; exit 77; }; PATH="${IDENT_STUBS}:${WORK}/nof" _harden_fs_apply nof1.test ) > "${WORK}/.cikti" 2>&1; rc=$?
+assert_eq "$([[ "$rc" != 0 ]] && echo red || echo gecti)" "red" "flock yok: --apply sıfır olmayan çıkış"
+assert_not_contains "$(cat "${WORK}/.cikti")" "KİLİTSİZ DEVAM" "flock yok: kilit adımı geçilmedi (durum değişikliğine ulaşılmadı)"
+assert_contains "$(cat "${WORK}/.cikti")" "harden-fs REDDEDİLDİ (nof1.test): 'flock' bulunamadı" "flock yok: açık ileti (alan adı + neden)"
+assert_not_contains "$(cat "${WORK}/.cikti")" "harden-fs uygulandı" "flock yok: başarı iletisi yok"
+assert_eq "$(cat "$LOCKLOG")" "" "flock yok: _deploy_lock çağrılmadı (kilitsiz uyarıp geçen yola düşülmedi)"
+_untouched "apply/flock yok" nof1.test
+mkdir -p "${SRVCTL_STATE_DIR}/nof2.test"; _mkdom nof2.test
+rec="${SRVCTL_STATE_DIR}/nof2.test/fs-before"
+printf '%s root 751\n%s/releases web_nof2_test 750\n' "${WEB_ROOT}/nof2.test" "${WEB_ROOT}/nof2.test" > "$rec"
+ident_reset; : > "$LOCKLOG"
+# shellcheck disable=SC2329
+( unset -f flock; _fs_revert_gate() { echo "KİLİTSİZ DEVAM"; exit 77; }; PATH="${IDENT_STUBS}:${WORK}/nof" _harden_fs_revert nof2.test ) > "${WORK}/.cikti" 2>&1; rc=$?
+assert_eq "$([[ "$rc" != 0 ]] && echo red || echo gecti)" "red" "flock yok: --revert sıfır olmayan çıkış"
+assert_not_contains "$(cat "${WORK}/.cikti")" "KİLİTSİZ DEVAM" "flock yok: revert kilit adımını geçmedi"
+assert_contains "$(cat "${WORK}/.cikti")" "harden-fs REDDEDİLDİ (nof2.test): 'flock' bulunamadı" "flock yok: revert de açık iletiyle reddedildi"
+assert_eq "$(grep -c . "$rec" | tr -d ' ')" "2" "flock yok: geri alma kaydı korundu"
+assert_eq "$(cat "$LOCKLOG")" "" "flock yok: revert _deploy_lock'a gitmedi"
+assert_eq "$(ident_n ROOT chown "${WEB_ROOT}/nof2.test")" "0" "flock yok: revert alan ağacına chown yapmadı"
+assert_eq "$(_stat_mode "${WEB_ROOT}/nof2.test/releases")" "750" "flock yok: revert releases modunu değiştirmedi"
+unset -f flock                   # B bölümü gerçek (ya da perl köprülü) flock ister
 
 echo "== B GERÇEK deploy kilidi: deploy ile aynı dosya, BEKLEMEZ =="
 FAKEBIN="${WORK}/fakebin"; mkdir -p "$FAKEBIN"

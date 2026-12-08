@@ -34,6 +34,8 @@ source "${REPO_ROOT}/lib/domain.sh"
 source "${REPO_ROOT}/lib/security.sh"
 # shellcheck disable=SC2329
 _deploy_lock() { :; }
+# shellcheck disable=SC2329
+flock() { :; }
 WEBFAIL=0
 # Yetki düşürme taklidi: gerçek yardımcı id/uid ister; burada ident runuser taklidi (W kimliği) kullanılır. WEBFAIL=1 => düşürme yok.
 # shellcheck disable=SC2329

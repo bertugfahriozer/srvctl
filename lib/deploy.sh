@@ -2319,7 +2319,7 @@ _deploy_run() {
     #     olan girdiyi yakalar; oluşturmadan SONRA girdiyi değiştirmeyi yakalamaz.
     #  2) releases/ kök sahipli (_deploy_assert_root_layout kapısı): kiracı bu dizinde girdi oluşturup yeniden adlandıramaz,
     #     oluşturmadan sonraki yarış da kapalıdır.
-    mkdir -- "$release_dir" \
+    mkdir -m 750 -- "$release_dir" \
         || error "Release dizini oluşturulamadı (zaten var — sembolik bağlantı saldırısı olabilir): ${release_dir}"
 
     # HOST BULGUSU (gerçek Laravel deploy'u, Ubuntu 22.04): switch'ten ÖNCEKİ
@@ -2331,6 +2331,11 @@ _deploy_run() {
     # çalıştığı için de temizlenmez.
     # Trap switch başarılı olunca kaldırılır (o noktadan sonra release CANLIDIR).
     trap '_deploy_discard_release "$base" "$release_dir"' EXIT INT TERM
+    # Dizin 'diğer'e kapalı doğar (750) ve grubu web_user olur: adım 3'teki 'chmod -R 750'ye kadar kaynak ağaç başka yerel kullanıcılara
+    # okunamaz; adım 3'ten önce web kimliğine düşen tek release okuması (_deploy_link_shared 'cp -r') grup biti ile geçer. chgrp trap'ten
+    # SONRA: başarısız olursa dizin diskte kalmaz.
+    chgrp -h -- "$web_user" "$release_dir" \
+        || error "Release dizininin grubu ${web_user} yapılamadı: ${release_dir}"
     GIT_ALLOW_PROTOCOL='https:ssh:git' git clone --depth 1 --branch "${branch}" -- "${repo_url}" "${release_dir}" 2>/dev/null \
         || error "Git clone başarısız. Repo URL'si ve branch'i kontrol edin."
     success "Clone tamamlandı"

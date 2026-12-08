@@ -54,6 +54,8 @@ _deploy_lock() {
     [[ -z "${LOCK_REL_MODE:-}" ]] || /bin/chmod "$LOCK_REL_MODE" "${WEB_ROOT}/$1/releases"
 }
 # shellcheck disable=SC2329
+flock() { :; }
+# shellcheck disable=SC2329
 _derive_php() { printf '8.3'; }
 # shellcheck disable=SC2329
 _deploy_chroot_active() { return 0; }

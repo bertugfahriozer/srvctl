@@ -750,7 +750,11 @@ _security_load_domain_lib() {
 # harden-fs --apply/--revert, alanın deploy kilidini (deploy.sh:_deploy_lock — deploy, rollback ve cron işiyle ORTAK; bloklamaz,
 # tutuluyorsa 'bir deploy zaten çalışıyor' ile reddeder) alır: süren bir deploy varken sahiplik değişmez. bin/srvctl yalnız tek modül
 # yüklediğinden deploy.sh burada guard'lı source edilir (_deploy_lock önceden tanımlıysa — testte taklit — yeniden source edilmez).
+# FAIL-CLOSED: _deploy_lock 'flock' yokken uyarıp kilitsiz döner (deploy için bilinçli karar); sahiplik değiştiren harden-fs için
+# kilitsiz sürmek kabul edilmez, bu yüzden 'flock' yoksa burada durulur.
 _harden_fs_lock() {
+    command -v flock >/dev/null 2>&1 \
+        || error "harden-fs REDDEDİLDİ (${1}): 'flock' bulunamadı (util-linux) — deploy kilidi alınamıyor, sahiplik değiştirilmedi"
     if ! declare -F _deploy_lock >/dev/null 2>&1; then
         local lib="${SRVCTL_ROOT}/lib/deploy.sh"
         # shellcheck disable=SC1090
