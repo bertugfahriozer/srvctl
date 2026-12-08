@@ -1661,7 +1661,7 @@ _domain_fs_plan() {
         "logs|${web_user}|750"
         "tmp|${web_user}|770"
         "sessions|${web_user}|770"
-        "releases|${web_user}|750"
+        "releases|root|751"
         "shared|${web_user}|750"
         "shared/.env|${web_user}|640"
     )
@@ -1870,7 +1870,9 @@ _domain_apply_fs_ownership() {
     #    (proc dahil) ve kontrol dosyaları hiç web_user'a geçmez: kiracı onları yeniden adlandıramaz/değiştiremez.
     #    Yaprak sembolik bağsa (yukarıda doğrulanan deploy bağı) bağın KENDİSİ 'chown -h' ile verilir;
     #    bağ izlenmez, bağ yolu üzerinden 'chown -R' ASLA çalışmaz.
+    #    'releases' ATLANIR: düğüm hiçbir anda kiracıya verilmez (adım 5'te root:root 751), release dizinlerini deploy verir.
     for wleaf in "${_DOMAIN_FS_WEB_NAMES[@]}"; do
+        [[ "$wleaf" != releases ]] || continue
         if [[ -L "${base}/${wleaf}" ]]; then
             chown -h "${web_user}:${web_user}" "${base}/${wleaf}" || return 1
             continue
@@ -1915,6 +1917,9 @@ _domain_apply_fs_ownership() {
     for leaf in public_html private logs; do _domain_fs_row_apply "$base" "${base}/${leaf}" "$web_user" 750; done
     for leaf in tmp sessions; do _domain_fs_row_apply "$base" "${base}/${leaf}" "$web_user" 770; done
     _domain_fs_row_apply "$base" "${base}/private/writable" "$web_user" 770 -R
+    # 'releases' düğümü kök sahipli (yalnız bu inode; altındaki release dizinlerine dokunulmaz, sahibi deploy'dur): deploy kökü
+    # release'i burada açar, kiracı bu dizinde girdi oluşturup yeniden adlandıramaz. Alan dizini kök-yalnız olduktan sonra uygulanır.
+    _domain_fs_row_apply "$base" "${base}/releases" root 751
     ! $had_bootid || _chroot_bootid_ensure "$base" \
         || warn "boot_id salt okur bağı yeniden kurulamadı (${base}) — 'srvctl domain repair' ile kurun"
     return 0

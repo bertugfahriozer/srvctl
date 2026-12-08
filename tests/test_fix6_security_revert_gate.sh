@@ -20,6 +20,8 @@ CALLS="${WORK}/cagrilar"; : > "$CALLS"
 # shellcheck disable=SC2329
 log_action() { :; }
 # shellcheck disable=SC2329
+_deploy_lock() { :; }
+# shellcheck disable=SC2329
 domain_exists() { return 0; }
 # shellcheck disable=SC2329
 _fs_revert_gate() { printf 'gate [%s] [%s] n=%s\n' "${1:-}" "${2:-}" "$#" >> "$CALLS"; return "${GATE_RC:-0}"; }

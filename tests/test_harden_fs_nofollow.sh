@@ -29,6 +29,8 @@ RACE_PATH=""
 # shellcheck disable=SC2329
 log_action() { :; }
 # shellcheck disable=SC2329
+_deploy_lock() { :; }
+# shellcheck disable=SC2329
 chown() { printf 'chown %s\n' "$*" >> "$CALLS"; _race_swap "${*: -1}"; return 0; }
 # shellcheck disable=SC2329
 chmod() { _race_swap "${*: -1}"; command chmod "$@"; }

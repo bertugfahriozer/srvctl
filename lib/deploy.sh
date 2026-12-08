@@ -28,13 +28,20 @@ _deploy_layout_bad() {
     return 0
 }
 
-# deploy/rollback kapısı: alan dizini kök-yalnız, shared/releases gerçek dizin; değilse REDDEDER.
+# deploy/rollback kapısı: alan dizini kök-yalnız, shared/releases gerçek dizin, releases (varsa) kök-yalnız ve 'diğer' için geçilebilir
+# (x); değilse REDDEDER. Kök release'i releases/ altında açıp özyinelemeli işlem yapar: o dizinde kiracının değiştirebileceği bileşen
+# kalmamalı. nginx/FPM/worker releases/'i yalnız geçer: 'diğer' x biti yoksa site sunulamaz.
 _deploy_assert_root_layout() {
     local domain="$1" op="$2" bad_leaf
+    local rel="${WEB_ROOT}/${domain}/releases"
     _dir_root_only "${WEB_ROOT}/${domain}" \
         || security_error "${op} REDDEDİLDİ (${domain}): alan dizini kök sahipli/grup-diğer yazılamaz değil — önce 'srvctl security harden-fs ${domain} --apply'"
     bad_leaf=$(_deploy_layout_bad "${WEB_ROOT}/${domain}") \
         || security_error "${op} REDDEDİLDİ (${domain}): ${bad_leaf}/ sembolik bağ ya da dizin değil — kaldırın/inceleyin (hiçbir şey yapılmadı)"
+    [[ ! -e "$rel" ]] || _dir_root_only "$rel" \
+        || security_error "${op} REDDEDİLDİ (${domain}): releases/ kök sahipli/grup-diğer yazılamaz değil — önce 'srvctl security harden-fs ${domain} --apply' (hiçbir şey yapılmadı)"
+    [[ ! -e "$rel" || "$(_stat_mode "$rel")" =~ [1357]$ ]] \
+        || security_error "${op} REDDEDİLDİ (${domain}): releases/ 'diğer' için geçiş (x) bitine sahip değil (751/755 olmalı) — site sunulamaz; önce 'srvctl security harden-fs ${domain} --apply' (hiçbir şey yapılmadı)"
 }
 
 # 'deploy prune' DOMAINS= kapısı. Hedefi _deploy_prune ile AYNI kuralla çözer: --all her
@@ -2074,6 +2081,8 @@ _deploy_run() {
     _deploy_assert_root_layout "$domain" deploy
 
     _deploy_lock "$domain"
+    # Erken kapı ile kilit arasında düzen değişmiş olabilir (ör. harden-fs --revert kilidi az önce bırakmış): kapı kilit ALTINDA yeniden.
+    _deploy_assert_root_layout "$domain" deploy
 
     local sname
     sname=$(safe_name "$domain")
@@ -2302,24 +2311,14 @@ _deploy_run() {
 
     # 1. Clone
     step "1/9" "Git clone (branch: ${branch})..."
-    mkdir -p "${base}/releases"
-    # GÜVENLİK (bkz. rapor K2 — root RCE): 'release_dir' öngörülebilir bir ada
-    # sahipti (yalnız tarih/saat; artık rastgele sonekli, bkz. _deploy_rand_suffix)
-    # ve ARADA [[ -e ]]/[[ -L ]] kontrolü YOKTU. releases/ web_user tarafından
-    # yazılabilir (750 web_user:web_user, FPM open_basedir içinde) — saldırgan
-    # tahmin ettiği/floodladığı bir release id'sine ROOT'un YAZABİLECEĞİ ama
-    # web_user'ın YAZAMAYACAĞI, VAR OLAN BOŞ bir dizine (ör.
-    # /usr/local/srvctl/plugins/<ad> ya da /var/spool/cron/crontabs) sembolik
-    # bağlantı koyabiliyordu: 'git clone' symlink'i ÇÖZER ve hedef boşsa
-    # KLONLAR (git yalnız "var ve boş değil" durumunda reddeder — dangling
-    # symlink'te EEXIST ile başarısız olur, doğrulandı) → ROOT olarak çalışan
-    # bu 'git clone' saldırganın deposunu o ayrıcalıklı konuma yazardı (ör.
-    # plugins/<ad>/.enabled + main.sh → her srvctl çağrısında ROOT olarak
-    # source edilir, bkz. lib/plugin.sh:load_plugins).
-    # Aşağıdaki 'mkdir' (parolasız, -p YOK) ATOMİKTİR: hedefte HERHANGİ bir şey
-    # (symlink — dangling ya da değil —, dosya, dizin) zaten varsa mkdir(2)
-    # EEXIST ile başarısız olur; TOCTOU penceresi YOK. Bu tek satır saldırıyı
-    # RCE'den fail-closed bir deploy hatasına indirger.
+    [[ -d "${base}/releases" ]] || mkdir -m 751 -- "${base}/releases"
+    # GÜVENLİK (bkz. rapor K2 — root RCE): releases/ kiracıya aitse kiracı bir release id'sine ROOT'un yazabileceği, web_user'ın
+    # yazamayacağı, var olan boş bir dizine (ör. /usr/local/srvctl/plugins/<ad>) sembolik bağ koyar: 'git clone' bağı çözer ve
+    # hedef boşsa klonlar (bkz. lib/plugin.sh:load_plugins). İki katman:
+    #  1) Aşağıdaki 'mkdir' (parolasız, -p YOK) atomiktir: hedefte bağ/dosya/dizin ne varsa EEXIST ile düşer. YALNIZ önceden var
+    #     olan girdiyi yakalar; oluşturmadan SONRA girdiyi değiştirmeyi yakalamaz.
+    #  2) releases/ kök sahipli (_deploy_assert_root_layout kapısı): kiracı bu dizinde girdi oluşturup yeniden adlandıramaz,
+    #     oluşturmadan sonraki yarış da kapalıdır.
     mkdir -- "$release_dir" \
         || error "Release dizini oluşturulamadı (zaten var — sembolik bağlantı saldırısı olabilir): ${release_dir}"
 
@@ -2398,10 +2397,10 @@ _deploy_run() {
 
     # 3. İzinler — composer/hook'lardan ÖNCE (T3): yetki düşürülmüş süreçlerin
     #    release dizinine yazabilmesi için sahiplik burada devredilir.
-    #    chown -Rh: symlink'in KENDİSİNİ sahiplen, hedefini değil — aksi halde
-    #    release/.env üzerinden shared/.env'in sahipliği değişirdi.
+    #    Kök özyinelemeli chmod/setfacl'ı ağaç hâlâ kendisine aitken yapar; chown -Rh EN SON gelir
+    #    (kiracı sahipliğindeki ağaçta kök özyinelemez). -h: symlink'in KENDİSİNİ sahiplen,
+    #    hedefini değil — aksi halde release/.env üzerinden shared/.env'in sahipliği değişirdi.
     step "3/9" "İzinler ayarlanıyor..."
-    chown -Rh "${web_user}:${web_user}" "${release_dir}"
     chmod -R 750 "${release_dir}"
     # ACL — www-data (nginx) release içeriğini okuyabilsin (bkz. rapor Y5).
     # 'srvctl domain add' yalnız İLK KURULUMDAKİ gerçek public_html'e setfacl
@@ -2418,12 +2417,13 @@ _deploy_run() {
     # her deploy'da release'e de aynı ACL'i (+ varsayılan ACL, sonradan
     # oluşan dosyalar için) uygulamak.
     if command -v setfacl &>/dev/null; then
-        setfacl -R -m "u:www-data:rx" "${release_dir}" 2>/dev/null \
+        setfacl -R -P -m "u:www-data:rx" "${release_dir}" 2>/dev/null \
             || warn "setfacl release'e uygulanamadı — nginx statik dosyaları (css/js/img) 403 dönebilir"
-        setfacl -R -d -m "u:www-data:rx" "${release_dir}" 2>/dev/null || true
+        setfacl -R -P -d -m "u:www-data:rx" "${release_dir}" 2>/dev/null || true
     else
         warn "'setfacl' bulunamadı (acl paketi kurulu değil) — nginx statik dosyaları 403 dönebilir. Kurulum: apt install acl"
     fi
+    chown -Rh "${web_user}:${web_user}" "${release_dir}"
     for pair in "${shared_pairs[@]}"; do
         shared_subdir="${pair#*:}"
         if [[ -d "${shared_dir}/${shared_subdir}" ]]; then
@@ -2653,6 +2653,7 @@ _deploy_rollback() {
     _deploy_assert_root_layout "$domain" rollback
 
     _deploy_lock "$domain"
+    _deploy_assert_root_layout "$domain" rollback
 
     # _deploy_reload_fpm'e geçilir: izole domainde paylaşılan php<ver>-fpm
     # yerine srvctl-fpm-<sname>.service reload edilmeli (set -u altında
@@ -2800,6 +2801,10 @@ _deploy_prune_one() {
     [[ -d "$releases" && ! -L "$releases" ]] || return 0
     if [[ "$mode" != "dry" ]] && ! _dir_root_only "$base"; then
         security_event "prune REDDEDİLDİ (${domain}): alan dizini kök sahipli/grup-diğer yazılamaz değil — önce 'srvctl security harden-fs ${domain} --apply' (hiçbir release silinmedi)"
+        return 0
+    fi
+    if [[ "$mode" != "dry" ]] && ! _dir_root_only "$releases"; then
+        security_event "prune REDDEDİLDİ (${domain}): releases/ kök sahipli/grup-diğer yazılamaz değil — önce 'srvctl security harden-fs ${domain} --apply' (hiçbir release silinmedi)"
         return 0
     fi
 

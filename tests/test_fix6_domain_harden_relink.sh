@@ -26,6 +26,8 @@ RELINK_BASE=""; RELINK_LEAF=""
 # shellcheck disable=SC2329
 log_action() { :; }
 # shellcheck disable=SC2329
+_deploy_lock() { :; }
+# shellcheck disable=SC2329
 runuser() { printf 'runuser %s\n' "$*" >> "$CALLS"; return 0; }
 # shellcheck disable=SC2329
 chown() {

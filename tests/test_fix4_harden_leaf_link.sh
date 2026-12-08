@@ -26,6 +26,8 @@ VICTIM_DIR="${OUTSIDE}/hedef-dizin"
 # shellcheck disable=SC2329
 log_action() { :; }
 # shellcheck disable=SC2329
+_deploy_lock() { :; }
+# shellcheck disable=SC2329
 chown() { printf 'chown %s\n' "$*" >> "$CALLS"; return 0; }
 # shellcheck disable=SC2329
 runuser() {
@@ -72,7 +74,8 @@ assert_eq "$(grep -c "chown [^ ]* [^ ]* ${b}/releases/${RID}\$" "$CALLS" | tr -d
 assert_eq "$([[ -L "$b/public_html" ]] && echo bag || echo degil)" "bag" "public_html hâlâ bağ (silinmedi/değiştirilmedi)"
 assert_eq "$(readlink "$b/public_html")" "releases/${RID}" "bağ hedefi aynı"
 
-assert_contains "$(cat "$CALLS")" "chown -R web_lk0_test:web_lk0_test ${WEB_ROOT}/lk0.test/releases" "gerçek dizin releases normal akışla W'ye verildi"
+assert_eq "$(grep -c "chown -R .*${b}/releases" "$CALLS" | tr -d ' ')" "0" "releases W'ye özyinelemeli VERİLMEDİ (adım B: düğüm kök sahipli, release dizinlerine dokunulmaz)"
+assert_contains "$(cat "$CALLS")" "chown -h root:root ${b}/releases" "releases düğümünün KENDİSİ root:root yapıldı"
 
 echo "== deploy düzeni: public_html -> releases/<id>/public (göreli bağ) da kabul =="
 _victims_reset; _mk_domain lk0b.test

@@ -747,6 +747,19 @@ _security_load_domain_lib() {
         && declare -F _domain_render_fpm_unit >/dev/null 2>&1
 }
 
+# harden-fs --apply/--revert, alanın deploy kilidini (deploy.sh:_deploy_lock — deploy, rollback ve cron işiyle ORTAK; bloklamaz,
+# tutuluyorsa 'bir deploy zaten çalışıyor' ile reddeder) alır: süren bir deploy varken sahiplik değişmez. bin/srvctl yalnız tek modül
+# yüklediğinden deploy.sh burada guard'lı source edilir (_deploy_lock önceden tanımlıysa — testte taklit — yeniden source edilmez).
+_harden_fs_lock() {
+    if ! declare -F _deploy_lock >/dev/null 2>&1; then
+        local lib="${SRVCTL_ROOT}/lib/deploy.sh"
+        # shellcheck disable=SC1090
+        [[ -f "$lib" ]] && source "$lib" && declare -F _deploy_lock >/dev/null 2>&1 \
+            || error "deploy.sh yüklenemedi — harden-fs kilidi alınamıyor (${lib})"
+    fi
+    _deploy_lock "$1"
+}
+
 # ─── Domain'in EFEKTİF DOMAIN_ISOLATED_FPM değerini döner (koordinatör
 # takibi — _check_fpm_isolation'ın kapsam sınırının kapanışı) ───
 # ÖNCEDEN _check_fpm_isolation yalnız GLOBAL DOMAIN_ISOLATED_FPM'e
@@ -1344,6 +1357,32 @@ _harden_fs_dry() {
         printf '    %s -> %s:%s %s  (mevcut: %s %s)\n' \
             "$path" "$owner" "$owner" "$mode" "$(_stat_owner "$path")" "$(_stat_mode "$path")"
     done < <(_domain_fs_plan "$base" "$web_user" "$framework")
+    _harden_fs_releases_scan "$base" "$web_user" dry
+}
+
+# releases/ altındaki DOĞRUDAN girdileri tarar (özyinelemesiz, sembolik bağ izlenmeden). 'releases' artık 'diğer' için geçilebilir
+# (751); 'diğer' biti açık bir release dizini yabancı kullanıcıya geçiş açardı: 'apply' o dizinin KENDİ modundan o-rwx düşer
+# (web kullanıcısı kimliğiyle; kök kiracı sahipli yolda chmod yapmaz), 'dry' yalnız listeler. Dizin olmayan girdiler (bağ, dosya)
+# her iki kipte yalnız bildirilir: silinmez, düzeltilmez.
+_harden_fs_releases_scan() {
+    local base="$1" web_user="$2" run="$3" rel="${1}/releases" e m q
+    [[ -d "$rel" ]] && ! _domain_fs_path_has_symlink "$base" "$rel" || return 0
+    while IFS= read -r -d '' e; do
+        q="$(printf '%s' "$e" | LC_ALL=C tr -c 'A-Za-z0-9/._-' '?')"   # ad kiracı denetiminde olabilir (satır sonu/kaçış): yalnız güvenli karakterler basılır
+        if [[ -L "$e" || ! -d "$e" ]]; then
+            printf '    %s -> dizin değil (bağ/dosya): yalnız bildirim, dokunulmaz\n' "$q"
+            continue
+        fi
+        m="$(_stat_mode "$e")" || continue
+        [[ "${m: -1}" != 0 ]] || continue
+        if [[ "$run" == dry ]]; then
+            printf '    %s -> diğer bitleri açık (%s): --apply o-rwx düşürür\n' "$q" "$m"
+        elif _domain_run_as_web_user "$web_user" chmod o-rwx "$e" 2>/dev/null; then
+            info "releases: ${q} diğer bitleri kapatıldı (${m} -> o-rwx)"
+        else
+            warn "releases: ${q} diğer bitleri kapatılamadı (${m}) — dizin ${web_user}'a ait değil ya da yetki düşürme yok"
+        fi
+    done < <(find "$rel" -mindepth 1 -maxdepth 1 -print0)
 }
 
 # Apply: hedef sahiplik modelini uygula. Önce mevcut durumu state dizinine
@@ -1353,6 +1392,7 @@ _harden_fs_apply() {
     local domain="$1" base="${WEB_ROOT}/${1}" web_user
     web_user="web_$(safe_name "$domain")"
     domain_exists "$domain" || { warn "Domain yok: ${domain}"; return 0; }
+    _harden_fs_lock "$domain"
 
     local state_dir="${SRVCTL_STATE_DIR}/${domain}"
     secure_dir "$state_dir" 700
@@ -1385,6 +1425,9 @@ _harden_fs_apply() {
         _domain_fs_row_apply "$base" "$path" "$owner" "$mode" || return 1
     done < <(_domain_fs_plan "$base" "$web_user" "$framework")
 
+    # 2b. releases/ altındaki doğrudan release dizinlerinde 'diğer' bitlerini kapat (751 düğüm yabancıya geçiş açar).
+    _harden_fs_releases_scan "$base" "$web_user" apply
+
     # 3. '.srvctl-meta' İÇERİĞİNİ beyaz liste ile yeniden yaz (O1 TAM kapanışı).
     #    Yalnız sahiplik/izin (chown/chmod, yukarıdaki adım 1) DEĞİL, İÇERİK de
     #    sertleştirilir — aksi halde hardened-öncesi bir tamper (ör. baştaki
@@ -1414,6 +1457,7 @@ _harden_fs_apply() {
 _harden_fs_revert() {
     local domain="$1"
     domain_exists "$domain" || { warn "Domain yok: ${domain}"; return 0; }
+    _harden_fs_lock "$domain"
 
     local state_dir="${SRVCTL_STATE_DIR}/${domain}"
     local rec="${state_dir}/fs-before"
