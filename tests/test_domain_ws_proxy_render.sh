@@ -12,13 +12,14 @@ set +e
 
 echo "══ A: şablon metinleri (bayt kilidi) ══"
 EXP_BOARD=$(cat <<'EOF'
-# TOKENS: WS_SOCKET LOG_DIR
+# TOKENS: WS_SOCKET LOG_DIR WS_CONN_IP
 # Besleyen: lib/edge.sh — yalnız 'srvctl domain ws-proxy <alan> on' (OPT-IN). SRVCTL ÜRETİR — elle düzenlemeyin; 'off' siler.
 # Soket yolu alan adından TÜRETİLİR; komut satırından ya da kiracıdan değer girmez. add_header ve error_log KASITLI YOK.
+# Bağlantı sınırı AYRI bölgede (conn_per_ip_ws; conf.d/srvctl-ws.conf tanımlar): WS bağlantıları vhost geneli conn_per_ip sayacını tüketmez. WS_CONN_IP: conf/srvctl.conf.
 location = /ws/board {
     limit_except GET { deny all; }
 
-    limit_conn conn_per_ip 20;
+    limit_conn conn_per_ip_ws {{WS_CONN_IP}};
 
     access_log {{LOG_DIR}}/access.log srvctl_ws;
 
@@ -51,6 +52,8 @@ map $http_upgrade $srvctl_ws_connection {
     "~*^websocket$" upgrade;
 }
 log_format srvctl_ws '$remote_addr - [$time_local] "$request_method $uri" $status $body_bytes_sent $request_time $upstream_status';
+# /ws/board'a ÖZEL bağlantı bölgesi: açık WebSocket bağlantıları vhost geneli conn_per_ip sayacını tüketmesin (limit_conn sayısı ws-board.conf.tpl'de).
+limit_conn_zone $binary_remote_addr zone=conn_per_ip_ws:10m;
 EOF
 )
 assert_eq "$(cat "$TPL_BOARD")" "$EXP_BOARD" "ws-board.conf.tpl metni onaylı metinle BİREBİR"
@@ -75,7 +78,7 @@ assert_eq "$(printf '%s\n' "$RN" | grep '^[[:space:]]*access_log ')" "    access
 assert_eq "$(printf '%s\n' "$RN" | grep -c '^[[:space:]]*location ')" "1" "yalnız TEK location"
 assert_contains "$R" "location = /ws/board {" "tam eşleşmeli konum (=)"
 assert_contains "$R" "limit_except GET { deny all; }" "yalnız GET (POST → 403)"
-assert_contains "$R" "limit_conn conn_per_ip 20;" "konum düzeyi limit_conn 20"
+assert_contains "$R" "limit_conn conn_per_ip_ws 200;" "konum düzeyi limit_conn: AYRI bölge, varsayılan 200"
 assert_contains "$R" 'proxy_set_header Cookie "";' "Cookie boşaltılır"
 assert_contains "$R" 'proxy_set_header Authorization "";' "Authorization boşaltılır"
 assert_contains "$R" 'proxy_set_header Upgrade $srvctl_ws_upgrade;' "Upgrade yalnız map değişkeninden"
@@ -99,8 +102,8 @@ exp_dirs=$(printf '%s\n' access_log deny limit_conn limit_except location proxy_
 assert_eq "$dirs" "$exp_dirs" "K18: direktif kümesi TAM (beklenmeyen direktif yok)"
 tmph="${FM_STUBS}/render-http.conf"; printf '%s\n' "$(cat "$TPL_HTTP")" > "$tmph"
 fm_collect "$tmph"; assert_eq "$?" "0" "ws-http çıktısı nginx lexer'ından geçer"
-exp_http=$(printf '%s\n' 'default' 'log_format' 'map' '~*^websocket$' | LC_ALL=C sort | tr '\n' ' ')
-assert_eq "$(printf '%s' "$_FM_COLL" | cut -d'|' -f3 | cut -d' ' -f1 | LC_ALL=C sort -u | tr '\n' ' ')" "$exp_http" "ws-http direktif/giriş kümesi TAM (yalnız 2 map + log_format)"
+exp_http=$(printf '%s\n' 'default' 'limit_conn_zone' 'log_format' 'map' '~*^websocket$' | LC_ALL=C sort | tr '\n' ' ')
+assert_eq "$(printf '%s' "$_FM_COLL" | cut -d'|' -f3 | cut -d' ' -f1 | LC_ALL=C sort -u | tr '\n' ' ')" "$exp_http" "ws-http direktif/giriş kümesi TAM (2 map + log_format + limit_conn_zone)"
 
 echo "══ B2: GERÇEK vhost-ssl şablonu on kapılarından geçer ══"
 vh=$(render_template "${REPO_ROOT}/templates/nginx/vhost-ssl.conf.tpl" "DOMAIN=${D}" "SAFE_NAME=${S}" "WEB_ROOT=${WEB_ROOT}" "PHP_VERSION=8.3" \

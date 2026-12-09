@@ -291,6 +291,7 @@ run_cases <<'CASES'
 1 @@ baglam @@ limit_req zone=rl_api; @@ limit_req server düzeyinde
 1 @@ baglam @@ limit_conn conn_per_ip 10; @@ limit_conn server düzeyinde
 1 @@ arguman @@ location /x {¶ limit_conn other 10;¶} @@ limit_conn başka zone
+1 @@ arguman @@ location /x {¶ limit_conn conn_per_ip_ws 10;¶} @@ limit_conn conn_per_ip_ws (srvctl'in WS bölgesi) kullanıcıya KAPALI
 1 @@ arguman @@ location /x {¶ limit_conn conn_per_ip 0;¶} @@ limit_conn N=0
 1 @@ arguman @@ location /x {¶ limit_conn conn_per_ip x;¶} @@ limit_conn N sayı değil
 1 @@ arguman @@ location /x {¶ limit_except TRACE {¶ deny all;¶ }¶} @@ limit_except TRACE
