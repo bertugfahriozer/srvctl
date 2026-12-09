@@ -17,7 +17,7 @@ if (( WS_HAVE_SOCK == 0 )); then echo "── python3 yok: soket gerektiren test
 run() { ( _edge_ws_cmd "$@" ) >"$OUTF" 2>&1; RC=$?; OUT=$(cat "$OUTF"); }
 files_state() { find "${SRVCTL_NGINX_EDGE_DIR}" "${SRVCTL_NGINX_CONF_D}" "${SRVCTL_STATE_DIR}/_edge" -type f 2>/dev/null | LC_ALL=C sort | tr '\n' ' '; }
 want_board() {   # bağımsız (bash ile) beklenen ws-board içeriği: şablon + jeton değiştirme
-    local t a='{{WS_SOCKET}}' b='{{LOG_DIR}}'; t=$(cat "$TPL_BOARD"); t="${t//$a/$SOCK}"; t="${t//$b/$LOGD}"; printf '%s' "$t"
+    local t a='{{WS_SOCKET}}' b='{{LOG_DIR}}' c='{{WS_CONN_IP}}'; t=$(cat "$TPL_BOARD"); t="${t//$a/$SOCK}"; t="${t//$b/$LOGD}"; t="${t//$c/200}"; printf '%s' "$t"
 }
 nothing_written() { assert_eq "$(files_state)" "" "$1: HİÇBİR dosya yazılmadı (edge.d/conf.d/kayıt boş)"; }
 

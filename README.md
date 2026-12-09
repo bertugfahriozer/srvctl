@@ -1283,9 +1283,10 @@ Geri alma: `fm-up <alan> off [--purge-cert]`, `origin-lock <alan> off`, `tls-def
 nginx `location = /ws/board` isteğini alanın pano WebSocket sürecine (`<WEB_ROOT>/<alan>/shared/ws/board.sock`, worker açar) iletir. **Yalnız `framework=ci4` alanlar; `admin` rolü + alan yetkisi gerekir. Komut hiçbir değer almaz**
 (`--socket=…`, `--path=…`, fazladan argüman ⇒ hata, hiçbir şey yazılmaz): soket yolu alan adından türetilir ve `^/[A-Za-z0-9._/-]+/shared/ws/board\.sock$` ile 100 bayttan kısa olmalıdır.
 Üretilen dosyalar (root:644, köken kaydı `_edge/<safe>.edge` = `ws-board`, ortak dosya `GLOBAL.edge` = `ws-http`; hepsi `tpl=1`): `edge.d/<safe>/30-srvctl-ws-board.conf` (`templates/nginx/ws-board.conf.tpl`; vhost
-443 bloğu edge.d'yi zaten include eder, custom.d'ye girilmez) ve `conf.d/srvctl-ws.conf` (`ws-http.conf.tpl`: Upgrade/Connection `map`'leri ve tokensiz `log_format srvctl_ws`; ortak, sabit içerik; `off` bırakır).
-Konum: yalnız `GET` (`limit_except`), `limit_conn conn_per_ip 20`, `Upgrade`/`Connection` yalnız istemci `websocket` istediyse, `Cookie`/`Authorization` boş, `add_header` ve `error_log` YOK, erişim günlüğü
-kök-yalnız `/var/log/srvctl/<alan>/access.log` dosyasına token'sız `srvctl_ws` biçimiyle.
+443 bloğu edge.d'yi zaten include eder, custom.d'ye girilmez) ve `conf.d/srvctl-ws.conf` (`ws-http.conf.tpl`: Upgrade/Connection `map`'leri, tokensiz `log_format srvctl_ws` ve `limit_conn_zone … zone=conn_per_ip_ws:10m`; ortak, sabit içerik; `off` bırakır).
+Konum: yalnız `GET` (`limit_except`), `limit_conn conn_per_ip_ws <WS_CONN_IP>` (AYRI bölge; varsayılan 200, `conf/srvctl.conf` `WS_CONN_IP`, nginx üst sınırı 65535), `Upgrade`/`Connection` yalnız istemci `websocket` istediyse, `Cookie`/`Authorization` boş, `add_header` ve `error_log` YOK, erişim günlüğü
+kök-yalnız `/var/log/srvctl/<alan>/access.log` dosyasına token'sız `srvctl_ws` biçimiyle. Konum düzeyi `limit_conn` sunucu düzeyindekini EZER; ayrı bölge sayesinde açık WebSocket bağlantıları vhost geneli `limit_conn conn_per_ip` sayacını TÜKETMEZ
+(aksi halde aynı IP'deki — ör. ofis NAT'ı — açık bağlantılar o IP'nin normal sayfa isteklerini 429'a düşürürdü). Vhost şablonları ve hız profili değerleri değişmez.
 
 * **`on` ret koşulları (kilitten önce, salt-okur; rc 1, hiçbir yazım):** framework ci4 değil; vhost'un 443 bloğunda `edge.d` include'u yok ya da custom.d'den sonra (ya da yalnız-HTTP vhost; çare iletide: `srvctl domain rate-limit <alan> <profil>`);
   `edge.d/<safe>` ya da köken kayıt dizini güvenilmez; türetilen soket yolu uygunsuz/≥100 bayt; hız profilinde bağlantı/IP sınırı 20'nin altı; kök günlük dizini kök-yalnız değil ya da vhost 443 bloğunun `access_log`'u o dizini göstermiyor;
@@ -1303,6 +1304,10 @@ kök-yalnız `/var/log/srvctl/<alan>/access.log` dosyasına token'sız `srvctl_w
 
 **Canlıda sıra:** `srvctl domain ws-proxy <alan> on --dry` (içeriği ve uyarıları gör) → `srvctl domain ws-proxy <alan> on` → `srvctl domain ws-proxy <alan> status` → gerekirse `srvctl domain nginx-audit <alan>`.
 Geri alma: `srvctl domain ws-proxy <alan> off` (ortak `conf.d/srvctl-ws.conf` zararsızdır, kalır).
+**Mevcut kurulumda sürüm geçişi (`conn_per_ip_ws` bölgesi):** `self-update` şablonları günceller ama ws dosyalarını YENİDEN ÜRETMEZ; eski dosyalar (`limit_conn conn_per_ip 20`) çalışmaya devam eder. Geçiş: `srvctl domain ws-proxy <alan> on --dry` → `… on`
+(`init`/`repair` GEREKMEZ): önce `conf.d/srvctl-ws.conf` (bölge) yazılır, `nginx -t` + reload; ancak sonra `30-srvctl-ws-board.conf` yazılır. Bölge tanımsızken board `nginx -t`'yi düşürür (`zero size shared memory zone "conn_per_ip_ws"`),
+bu yüzden sıra komutun kendisinde garantilidir; bölge yazımı düşerse board'a hiç dokunulmaz. `WS_CONN_IP` değişince `on` yeniden çalıştırılır (`tests/test_ws_conn_zone.sh`).
+**Eski srvctl sürümüne dönülecekse** önce `ws-proxy <alan> off`, sonra sürüm geri alma, sonra `on`: yeni board kuruluyken eski sürümün `on`'u bölgeyi board'dan ÖNCE kaldırmaya çalışır, `nginx -t` düşer ve değişiklik geri alınır (zararsız ama ilerlemez).
 
 **Artık riskler** (kabul edilen, tespit edilen; önleme yok ya da başka işin konusu):
 
@@ -1315,8 +1320,9 @@ Geri alma: `srvctl domain ws-proxy <alan> off` (ortak `conf.d/srvctl-ws.conf` za
 * **WS-3** — `CVSS:3.1/AV:L/AC:L/PR:H/UI:N/S:U/C:L/I:N/A:N` **2.3**. Aynı sorgu dizesi ModSecurity denetim günlüğünde kalabilir (WAF açıksa).
 * **WS-4** — `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:N/I:N/A:L` **3.1**. `real_ip_header CF-Connecting-IP` yoksa `limit_conn` anahtarı istemci değil Cloudflare IP'sidir; bir istemcinin açtığı bağlantılar başkalarının bütçesini tüketir
   (`on` ve `security audit` uyarır).
-* **WS-5** — `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:N/I:N/A:L` **3.1**. `strict` hız profilinde bağlantı/IP sınırı 20'dir; konum düzeyi `limit_conn conn_per_ip 20` onu gevşetmez ama 20 WebSocket bağlantısı IP'nin bütün bütçesini tüketir
-  ve aynı IP'den normal sayfa istekleri `503` alabilir.
+* **WS-5** — KAPATILDI (`conn_per_ip_ws`). Önceki durum: `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:N/I:N/A:L` **3.1**; konum düzeyi `limit_conn conn_per_ip 20` aynı sayaca yazdığından açık WebSocket bağlantıları IP'nin normal sayfa isteklerini
+  (`strict` profilde 20'nci bağlantıdan sonra) reddettiriyordu. Şimdi WebSocket ayrı bölgede sayılır (IP başına `WS_CONN_IP`, varsayılan 200); aşım yalnız `/ws/board`'u 429 yapar. Kalan: aynı IP'den `WS_CONN_IP`'e kadar tünel açılabilir
+  (nginx tarafı: tünel başına 2 bağlantı; daemon tarafı sınırı ayrıdır).
 
 ### Kullanıcı Yönetimi (RBAC + 2FA)
 ```bash

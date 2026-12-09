@@ -1073,7 +1073,7 @@ _edge_ws_board_render() {   # $1 domain → stdout; rc 1 yol uygunsuz/şablon, 2
     local out
     _edge_ws_sock_valid "$1" || return 1
     out=$(render_template "$(_domconf_fm_tpl_dir)/ws-board.conf.tpl" \
-        "WS_SOCKET=$(_edge_ws_sock "$1")" "LOG_DIR=${SRVCTL_DOMAIN_LOG_ROOT}/${1}") || return 1
+        "WS_SOCKET=$(_edge_ws_sock "$1")" "LOG_DIR=${SRVCTL_DOMAIN_LOG_ROOT}/${1}" "WS_CONN_IP=$(_edge_int_conf WS_CONN_IP 200)") || return 1
     [[ "$out" != *'{{'* ]] || return 2
     printf '%s' "$out"
 }

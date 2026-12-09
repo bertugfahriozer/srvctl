@@ -5,7 +5,8 @@
                                             Upgrade: websocket ise 101 + ham yankı, değilse 200 'plain'
   greeter <soket> <bağlantı-günlüğü>        HTTP KONUŞMAYAN sahte süreç: bağlanınca hemen GREETING baytlarını basar (isteği okumaz), FIN yollar
   client <port> <mod> <yol> [N]             sahte tarayıcı: hs | plain | foo | post | root | hold (N eşzamanlı tünel) | rawhs | rawplain (ham bayt)
-Çıktı satırları: STATUS <kod>, H <başlık>: <değer>, ECHO ok|yok, HOLD <kodlar>, RAW <bayt-sayısı> <ilk baytlar>.
+                                            | holdmix (N tünel AÇIKKEN: NORMAL = GET /, EXTRA = N+1. tünel, NORMAL2 = GET /)
+Çıktı satırları: STATUS <kod>, H <başlık>: <değer>, ECHO ok|yok, HOLD <kodlar>, NORMAL|EXTRA|NORMAL2 <kod>, RAW <bayt-sayısı> <ilk baytlar>.
 """
 import base64
 import hashlib
@@ -190,6 +191,19 @@ def client_main(port, mode, path, n):
             codes.append(line.split(" ")[1])
             socks.append(s)
         print("HOLD %s" % ",".join(codes))
+        for s in socks:
+            s.close()
+    elif mode == "holdmix":
+        socks, codes = [], []
+        for _ in range(n):
+            s, line, h, rest = request(port, "GET", path, WS_HEAD)
+            codes.append(line.split(" ")[1])
+            socks.append(s)
+        print("HOLD %s" % ",".join(codes))
+        for tag, p, extra in (("NORMAL", "/", ""), ("EXTRA", path, WS_HEAD), ("NORMAL2", "/", "")):
+            s, line, h, rest = request(port, "GET", p, extra)
+            print("%s %s" % (tag, line.split(" ")[1]))
+            socks.append(s)
         for s in socks:
             s.close()
     else:

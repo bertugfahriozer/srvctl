@@ -9,7 +9,7 @@
 #       Upgrade: websocket ise 101 + ham yankı, değilse 200 'plain')
 #   'on'/'off' komutu GERÇEK 'nginx -t' ve GERÇEK reload ile çalışır (nginx() / systemctl taklidi lab nginx'ine yönlenir).
 # Ölçülen (tasarımda "ölçülmedi" olanlar): boş proxy_set_header başlığı göndermez; Upgrade'siz/yanlış Upgrade'li istekte tünel açılmaz;
-#   konum düzeyi access_log vhost günlüğünü ezer ve token'sızdır; POST 403 ve upstream'e ulaşmaz; limit_conn konum düzeyi 20 sunucu düzeyi 50'yi ezer;
+#   konum düzeyi access_log vhost günlüğünü ezer ve token'sızdır; POST 403 ve upstream'e ulaşmaz; limit_conn konum düzeyi (conn_per_ip_ws) sunucu düzeyi 50'yi ezer;
 #   101 yanıtında vhost güvenlik başlığı; nginx -t günlük dosyasını açar; upstream connect() sembolik bağı izler (WS-1); 502'de token vhost error.log'unda (WS-2);
 #   HTTP/2 üzerinden WebSocket; log_format conf.d'de vhost'tan ÖNCE olmalı; gerçek nginx -t düşünce geri alma.
 set -uo pipefail
@@ -175,9 +175,9 @@ assert_eq "$(( $(grep -c '/ws/board' "$LAB/logs/vhost-access.log") - vlog0 ))" "
 assert_ne "$(grep -c 'GET / ' "$LAB/logs/vhost-access.log")" "0" "(kontrol) vhost günlüğü başka yolları yazıyor"
 
 echo "══ limit_conn mirası ══"
-out=$(cl hold /ws/board 22)
+out=$(cl hold /ws/board 60)
 n101=$(printf '%s' "$out" | tr ',' '\n' | grep -c '101'); n503=$(printf '%s' "$out" | tr ',' '\n' | grep -c '503')
-assert_eq "${n101}/${n503}" "20/2" "ÖLÇÜM: konum düzeyi 'limit_conn conn_per_ip 20' sunucu düzeyi 50'yi ezer (22 tünelden 20'si 101, 2'si 503)"
+assert_eq "${n101}/${n503}" "60/0" "ÖLÇÜM: konum düzeyi 'limit_conn conn_per_ip_ws 200' sunucu düzeyi conn_per_ip 50'yi ezer (60 tünelin hepsi 101, 503 yok)"
 
 echo "══ HTTP/2 üzerinden WebSocket (bilgi) ══"
 if command -v curl >/dev/null 2>&1; then
